@@ -1,0 +1,838 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && userDocExists() && userDoc().status == 'Active';
+    }
+
+    function isAdmin() {
+      return isActiveUser() && userDoc().role in ['admin', 'Admin', 'administrator', 'Administrator'];
+    }
+
+    function parentMeeting(meetingId) {
+      return get(/databases/$(database)/documents/meetings/$(meetingId)).data;
+    }
+
+    function isValidWorkspaceMeta(data) {
+      return data.keys().hasAll(['adminInitialized', 'createdAt'])
+        && data.keys().hasOnly(['adminInitialized', 'createdAt'])
+        && data.adminInitialized is bool
+        && data.adminInitialized == true
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'employeeId', 'name', 'email', 'role',
+          'department', 'designation', 'joiningDate', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'employeeId', 'name', 'email', 'role',
+          'department', 'designation', 'joiningDate', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 32
+        && data.employeeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
+        && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 80
+        && data.joiningDate is string && data.joiningDate.size() == 10
+        && data.joiningDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.status in ['Active', 'Inactive']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDirectoryMember(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'role', 'designation', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'role', 'designation', 'status', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 80
+        && data.status in ['Active', 'Inactive']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+          'taskCode', 'title', 'description', 'assignedTo', 'assignedToName',
+          'assignedEmployeeCode', 'createdBy', 'priority', 'status',
+          'startDate', 'dueDate', 'progress', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'taskCode', 'title', 'description', 'assignedTo', 'assignedToName',
+          'assignedEmployeeCode', 'createdBy', 'priority', 'status',
+          'startDate', 'dueDate', 'progress', 'createdAt', 'updatedAt'
+        ])
+        && data.taskCode is string && data.taskCode.size() >= 1 && data.taskCode.size() <= 32
+        && data.taskCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 4000
+        && data.assignedTo is string && data.assignedTo.size() <= 128
+        && (data.assignedTo == '' || isValidId(data.assignedTo))
+        && data.assignedToName is string && data.assignedToName.size() <= 100
+        && data.assignedEmployeeCode is string && data.assignedEmployeeCode.size() <= 32
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.priority in ['Low', 'Medium', 'High']
+        && data.status in ['To Do', 'In Progress', 'Review', 'Blocked', 'Completed']
+        && data.startDate is string && data.startDate.size() == 10
+        && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.dueDate is string && data.dueDate.size() == 10
+        && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.dueDate >= data.startDate
+        && (data.progress is int || data.progress is float)
+        && data.progress >= 0 && data.progress <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskComment(data, taskId) {
+      return data.keys().hasAll(['taskId', 'authorId', 'authorName', 'authorRole', 'message', 'createdAt'])
+        && data.keys().hasOnly(['taskId', 'authorId', 'authorName', 'authorRole', 'message', 'createdAt'])
+        && data.taskId is string && data.taskId == taskId && isValidId(data.taskId)
+        && data.authorId is string && data.authorId == request.auth.uid && isValidId(data.authorId)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100
+        && data.authorRole in ['admin', 'employee']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'recipientId', 'taskId', 'title', 'message', 'type', 'read', 'actorId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'recipientId', 'taskId', 'title', 'message', 'type', 'read', 'actorId', 'createdAt'
+        ])
+        && data.recipientId is string && isValidId(data.recipientId)
+        && data.taskId is string && data.taskId.size() <= 128
+        && (data.taskId == '' || isValidId(data.taskId))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.type in ['task_assigned', 'task_updated', 'task_comment', 'status_changed']
+        && data.read is bool
+        && data.actorId is string && data.actorId == request.auth.uid && isValidId(data.actorId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTaskActivity(data) {
+      return data.keys().hasAll([
+          'taskId', 'assignedTo', 'taskOwnerId', 'actorId', 'actorName', 'action', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'taskId', 'assignedTo', 'taskOwnerId', 'actorId', 'actorName', 'action', 'createdAt'
+        ])
+        && data.taskId is string && isValidId(data.taskId)
+        && data.assignedTo is string && data.assignedTo.size() <= 128
+        && (data.assignedTo == '' || isValidId(data.assignedTo))
+        && data.taskOwnerId is string && isValidId(data.taskOwnerId)
+        && data.actorId is string && data.actorId == request.auth.uid && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMeeting(data) {
+      return data.keys().hasAll([
+          'meetingCode', 'title', 'agenda', 'meetingDate', 'startTime', 'meetingType', 'meetUrl',
+          'status', 'createdBy', 'createdByName', 'participantIds', 'participantNames',
+          'activeParticipantIds', 'startedAt', 'endedAt', 'isRecording',
+          'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage',
+          'momStatus', 'momError', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'meetingCode', 'title', 'agenda', 'meetingDate', 'startTime', 'meetingType', 'meetUrl',
+          'status', 'createdBy', 'createdByName', 'participantIds', 'participantNames',
+          'activeParticipantIds', 'startedAt', 'endedAt', 'isRecording',
+          'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage',
+          'momStatus', 'momError', 'createdAt', 'updatedAt'
+        ])
+        && data.meetingCode is string && data.meetingCode.size() >= 1 && data.meetingCode.size() <= 32
+        && data.meetingCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.agenda is string && data.agenda.size() <= 2000
+        && data.meetingDate is string && data.meetingDate.size() == 10
+        && data.meetingDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.startTime is string && data.startTime.size() == 5
+        && data.startTime.matches('^\\d{2}:\\d{2}$')
+        && data.meetingType in ['Online', 'In-person']
+        && data.meetUrl is string && data.meetUrl.size() <= 500
+        && (data.meetUrl == '' || data.meetUrl.matches('^https?://.+'))
+        && data.status in ['Upcoming', 'Ongoing', 'Completed']
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.participantIds is list && data.participantIds.size() >= 1 && data.participantIds.size() <= 50
+        && data.participantIds[0] is string && data.createdBy in data.participantIds
+        && data.participantNames is list && data.participantNames.size() >= 1 && data.participantNames.size() <= 50
+        && data.participantNames[0] is string
+        && data.participantIds.size() == data.participantNames.size()
+        && data.activeParticipantIds is list && data.activeParticipantIds.size() <= 50
+        && (data.activeParticipantIds.size() == 0 || data.activeParticipantIds[0] is string)
+        && data.startedAt is string && data.startedAt.size() <= 40
+        && data.endedAt is string && data.endedAt.size() <= 40
+        && data.isRecording is bool
+        && data.recordingStartedBy is string && data.recordingStartedBy.size() <= 128
+        && (data.recordingStartedBy == '' || isValidId(data.recordingStartedBy))
+        && data.recordingStartedByName is string && data.recordingStartedByName.size() <= 100
+        && data.recordingConsentMessage is string && data.recordingConsentMessage.size() <= 300
+        && data.momStatus in ['none', 'generating', 'generated', 'unavailable', 'error']
+        && data.momError is string && data.momError.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingParticipant(data, participantUid) {
+      return data.keys().hasAll([
+          'uid', 'name', 'role', 'designation', 'inRoom', 'hasJoined', 'joinedAt', 'leftAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'role', 'designation', 'inRoom', 'hasJoined', 'joinedAt', 'leftAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == participantUid && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.designation is string && data.designation.size() <= 80
+        && data.inRoom is bool
+        && data.hasJoined is bool
+        && data.joinedAt is string && data.joinedAt.size() <= 40
+        && data.leftAt is string && data.leftAt.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingMessage(data, meetingId) {
+      return data.keys().hasAll([
+          'meetingId', 'senderId', 'senderName', 'senderRole', 'kind', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'meetingId', 'senderId', 'senderName', 'senderRole', 'kind', 'text', 'createdAt'
+        ])
+        && data.meetingId is string && data.meetingId == meetingId && isValidId(data.meetingId)
+        && data.senderId is string && data.senderId == request.auth.uid && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        && data.senderRole in ['admin', 'employee']
+        && data.kind in ['chat', 'system']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMeetingTranscript(data, meetingId) {
+      return data.keys().hasAll([
+          'meetingId', 'speakerId', 'speakerName', 'text', 'recordedAt', 'durationSec', 'source', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'meetingId', 'speakerId', 'speakerName', 'text', 'recordedAt', 'durationSec', 'source', 'createdAt'
+        ])
+        && data.meetingId is string && data.meetingId == meetingId && isValidId(data.meetingId)
+        && data.speakerId is string && data.speakerId == request.auth.uid && isValidId(data.speakerId)
+        && data.speakerName is string && data.speakerName.size() >= 1 && data.speakerName.size() <= 100
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 10000
+        && data.recordedAt is string && data.recordedAt.size() >= 1 && data.recordedAt.size() <= 40
+        && (data.durationSec is int || data.durationSec is float) && data.durationSec >= 0 && data.durationSec <= 7200
+        && data.source == 'gemini-3.5-transcribe'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMeetingMom(data, meetingId) {
+      return data.keys().hasAll([
+          'meetingId', 'meetingTitle', 'meetingDateTime', 'participants', 'agenda',
+          'keyDiscussionPoints', 'importantDecisions', 'suggestions', 'actionItems',
+          'deadlines', 'nextMeetingDate', 'meetingSummary', 'transcriptWordCount',
+          'generatedByUid', 'generatedByName', 'generatedAt'
+        ])
+        && data.keys().hasOnly([
+          'meetingId', 'meetingTitle', 'meetingDateTime', 'participants', 'agenda',
+          'keyDiscussionPoints', 'importantDecisions', 'suggestions', 'actionItems',
+          'deadlines', 'nextMeetingDate', 'meetingSummary', 'transcriptWordCount',
+          'generatedByUid', 'generatedByName', 'generatedAt'
+        ])
+        && data.meetingId is string && data.meetingId == meetingId && isValidId(data.meetingId)
+        && data.meetingTitle is string && data.meetingTitle.size() >= 1 && data.meetingTitle.size() <= 160
+        && data.meetingDateTime is string && data.meetingDateTime.size() >= 1 && data.meetingDateTime.size() <= 120
+        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 50
+        && data.participants[0] is string
+        && data.agenda is string && data.agenda.size() <= 2000
+        && data.keyDiscussionPoints is list && data.keyDiscussionPoints.size() >= 1 && data.keyDiscussionPoints.size() <= 50
+        && data.keyDiscussionPoints[0] is string
+        && data.importantDecisions is list && data.importantDecisions.size() >= 1 && data.importantDecisions.size() <= 50
+        && data.importantDecisions[0] is string
+        && data.suggestions is list && data.suggestions.size() <= 50
+        && (data.suggestions.size() == 0 || data.suggestions[0] is string)
+        && data.actionItems is list && data.actionItems.size() <= 50
+        && (
+          data.actionItems.size() == 0
+          || (
+            data.actionItems[0] is map
+            && data.actionItems[0].keys().hasAll(['item', 'responsiblePerson', 'deadline'])
+            && data.actionItems[0].keys().hasOnly(['item', 'responsiblePerson', 'deadline'])
+            && data.actionItems[0].item is string && data.actionItems[0].item.size() <= 500
+            && data.actionItems[0].responsiblePerson is string && data.actionItems[0].responsiblePerson.size() <= 120
+            && data.actionItems[0].deadline is string && data.actionItems[0].deadline.size() <= 120
+          )
+        )
+        && data.deadlines is list && data.deadlines.size() >= 1 && data.deadlines.size() <= 50
+        && data.deadlines[0] is string
+        && data.nextMeetingDate is string && data.nextMeetingDate.size() >= 1 && data.nextMeetingDate.size() <= 200
+        && data.meetingSummary is string && data.meetingSummary.size() >= 1 && data.meetingSummary.size() <= 4000
+        && (data.transcriptWordCount is int || data.transcriptWordCount is float) && data.transcriptWordCount >= 0
+        && data.generatedByUid is string && data.generatedByUid == request.auth.uid && isValidId(data.generatedByUid)
+        && data.generatedByName is string && data.generatedByName.size() >= 1 && data.generatedByName.size() <= 100
+        && data.generatedAt is timestamp;
+    }
+
+    // Singleton workspace initialization lock (non-PII)
+    match /meta/{docId} {
+      allow get: if docId == 'workspace';
+      allow create: if isSignedIn()
+        && docId == 'workspace'
+        && isValidWorkspaceMeta(incoming())
+        && !exists(/databases/$(database)/documents/meta/workspace)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // User profiles & RBAC directory (PII isolated to owner or admin; roles immutable from client)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Existing admin provisioning an employee or team member account
+          isAdmin()
+          // One-time initial admin bootstrap (atomic with /meta/workspace creation)
+          || (
+            isOwner(userId)
+            && incoming().role == 'admin'
+            && incoming().status == 'Active'
+            && !exists(/databases/$(database)/documents/meta/workspace)
+            && existsAfter(/databases/$(database)/documents/meta/workspace)
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Admin updates employee profile, status, or role on another account (cannot demote self)
+          (
+            isAdmin()
+            && (incoming().role == existing().role || userId != request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'role', 'department', 'designation', 'joiningDate', 'status', 'updatedAt'
+            ])
+          )
+          // Action: Active user updates own display name (all protected fields immutable)
+          || (
+            isOwner(userId)
+            && isActiveUser()
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().email == existing().email
+            && incoming().employeeId == existing().employeeId
+            && incoming().department == existing().department
+            && incoming().designation == existing().designation
+            && incoming().joiningDate == existing().joiningDate
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    // Non-PII Workspace Directory (used by Admins and Employees for selecting meeting participants)
+    match /directory/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isAdmin() || isActiveUser());
+      allow list: if isSignedIn() && (isAdmin() || (isActiveUser() && resource.data.status == 'Active'));
+
+      allow create, update: if isSignedIn()
+        && isValidId(userId)
+        && isValidDirectoryMember(incoming(), userId)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && isActiveUser()
+            && incoming().role == userDoc().role
+            && incoming().status == userDoc().status
+            && incoming().name == userDoc().name
+            && incoming().designation == userDoc().designation
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
+    }
+
+    // Company Tasks
+    match /tasks/{taskId} {
+      allow get: if isSignedIn() && isValidId(taskId) && (existing().assignedTo == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.assignedTo == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().assignedTo == '' || exists(/databases/$(database)/documents/users/$(incoming().assignedTo)));
+
+      allow update: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().taskCode == existing().taskCode
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Admin full edit / reassign / state override
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'assignedTo', 'assignedToName',
+              'assignedEmployeeCode', 'priority', 'status',
+              'startDate', 'dueDate', 'progress', 'updatedAt'
+            ])
+            && (incoming().assignedTo == '' || exists(/databases/$(database)/documents/users/$(incoming().assignedTo)))
+          )
+          // Action: Assigned active employee updates status & progress (terminal 'Completed' state locked for employees)
+          || (
+            isActiveUser()
+            && existing().assignedTo == request.auth.uid
+            && existing().status != 'Completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'updatedAt'])
+          )
+          // Action: Assigned active employee touches updatedAt when posting a comment
+          || (
+            isActiveUser()
+            && existing().assignedTo == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(taskId) && isAdmin();
+
+      // Subcollection: Task Comments (Master Gate via parent task)
+      match /comments/{commentId} {
+        allow get: if isSignedIn()
+          && isValidId(taskId)
+          && isValidId(commentId)
+          && (
+            isAdmin()
+            || (isActiveUser() && get(/databases/$(database)/documents/tasks/$(taskId)).data.assignedTo == request.auth.uid)
+          );
+        allow list: if isSignedIn()
+          && isValidId(taskId)
+          && (
+            isAdmin()
+            || (isActiveUser() && get(/databases/$(database)/documents/tasks/$(taskId)).data.assignedTo == request.auth.uid)
+          );
+        allow create: if isSignedIn()
+          && isValidId(taskId)
+          && isValidId(commentId)
+          && isValidTaskComment(incoming(), taskId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/tasks/$(taskId))
+          && (
+            (isAdmin() && incoming().authorRole == 'admin')
+            || (
+              isActiveUser()
+              && incoming().authorRole == 'employee'
+              && get(/databases/$(database)/documents/tasks/$(taskId)).data.assignedTo == request.auth.uid
+            )
+          );
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(taskId) && isValidId(commentId) && isAdmin();
+      }
+    }
+
+    // Per-user Notifications
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && existing().recipientId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.recipientId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().read == false
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().recipientId))
+        && (
+          isAdmin()
+          || (
+            isActiveUser()
+            && incoming().taskId != ''
+            && exists(/databases/$(database)/documents/tasks/$(incoming().taskId))
+            && get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.assignedTo == request.auth.uid
+            && get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.createdBy == incoming().recipientId
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && existing().recipientId == request.auth.uid
+        && incoming().recipientId == existing().recipientId
+        && incoming().actorId == existing().actorId
+        && incoming().taskId == existing().taskId
+        && incoming().title == existing().title
+        && incoming().message == existing().message
+        && incoming().type == existing().type
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+
+      allow delete: if isSignedIn()
+        && isValidId(notificationId)
+        && existing().recipientId == request.auth.uid
+        && existing().read == true;
+    }
+
+    // Task Activity Audit History
+    match /taskActivities/{activityId} {
+      allow get: if isSignedIn()
+        && isValidId(activityId)
+        && (
+          existing().assignedTo == request.auth.uid
+          || existing().taskOwnerId == request.auth.uid
+          || isAdmin()
+        );
+      allow list: if isSignedIn()
+        && (
+          resource.data.assignedTo == request.auth.uid
+          || resource.data.taskOwnerId == request.auth.uid
+          || isAdmin()
+        );
+
+      allow create: if isSignedIn()
+        && isValidId(activityId)
+        && isValidTaskActivity(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/tasks/$(incoming().taskId))
+        && incoming().taskOwnerId == get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.createdBy
+        && (
+          isAdmin()
+          || (
+            isActiveUser()
+            && get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.assignedTo == request.auth.uid
+          )
+        );
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(activityId) && isAdmin();
+    }
+
+    // Company Meetings, Private Rooms, Transcripts & AI MoM
+    match /meetings/{meetingId} {
+      allow get: if isSignedIn()
+        && isValidId(meetingId)
+        && (
+          isAdmin()
+          || (isActiveUser() && request.auth.uid in existing().participantIds)
+        );
+      allow list: if isSignedIn()
+        && (
+          isAdmin()
+          || (isActiveUser() && request.auth.uid in resource.data.participantIds)
+        );
+
+      allow create: if isSignedIn()
+        && isValidId(meetingId)
+        && isValidMeeting(incoming())
+        && (isAdmin() || isActiveUser())
+        && incoming().createdBy == request.auth.uid
+        && incoming().status == 'Upcoming'
+        && incoming().activeParticipantIds.size() == 0
+        && incoming().isRecording == false
+        && incoming().momStatus == 'none'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(meetingId)
+        && isValidMeeting(incoming())
+        && incoming().meetingCode == existing().meetingCode
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByName == existing().createdByName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Admin or creator edits scheduled details before completion
+          (
+            (isAdmin() || (isActiveUser() && existing().createdBy == request.auth.uid))
+            && existing().status != 'Completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'agenda', 'meetingDate', 'startTime', 'meetingType', 'meetUrl',
+              'participantIds', 'participantNames', 'updatedAt'
+            ])
+          )
+          // Action 2: Invited participant joins meeting room
+          || (
+            (isAdmin() || isActiveUser())
+            && request.auth.uid in existing().participantIds
+            && existing().status != 'Completed'
+            && incoming().status == 'Ongoing'
+            && request.auth.uid in incoming().activeParticipantIds
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeParticipantIds', 'status', 'startedAt', 'updatedAt'
+            ])
+          )
+          // Action 3: Invited participant leaves meeting room (auto-completes when last participant leaves)
+          || (
+            (isAdmin() || isActiveUser())
+            && request.auth.uid in existing().participantIds
+            && existing().status != 'Completed'
+            && !(request.auth.uid in incoming().activeParticipantIds)
+            && (
+              (incoming().activeParticipantIds.size() > 0 && incoming().status == existing().status)
+              || (incoming().activeParticipantIds.size() == 0 && incoming().status == 'Completed' && incoming().isRecording == false)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeParticipantIds', 'status', 'endedAt', 'isRecording',
+              'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
+            ])
+          )
+          // Action 4: Invited participant starts or stops recording in active meeting
+          || (
+            (isAdmin() || isActiveUser())
+            && request.auth.uid in existing().participantIds
+            && existing().status != 'Completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isRecording', 'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
+            ])
+          )
+          // Action 5: Admin, creator, or active participant ends meeting
+          || (
+            (
+              isAdmin()
+              || (isActiveUser() && (existing().createdBy == request.auth.uid || request.auth.uid in existing().activeParticipantIds))
+            )
+            && existing().status != 'Completed'
+            && incoming().status == 'Completed'
+            && incoming().activeParticipantIds.size() == 0
+            && incoming().isRecording == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'activeParticipantIds', 'endedAt', 'isRecording',
+              'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
+            ])
+          )
+          // Action 6: Admin or invited participant updates MoM generation status on completed meeting
+          || (
+            (isAdmin() || (isActiveUser() && request.auth.uid in existing().participantIds))
+            && existing().status == 'Completed'
+            && incoming().status == 'Completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'momStatus', 'momError', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(meetingId)
+        && (isAdmin() || (isActiveUser() && existing().createdBy == request.auth.uid));
+
+      // Subcollection: Invited Participant Room Presence (Master Gate)
+      match /participants/{participantUid} {
+        allow get: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(participantUid)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+        allow list: if isSignedIn()
+          && isValidId(meetingId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+
+        allow create: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(participantUid)
+          && isValidMeetingParticipant(incoming(), participantUid)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && (
+            isAdmin()
+            || (
+              isActiveUser()
+              && (
+                parentMeeting(meetingId).createdBy == request.auth.uid
+                || (isOwner(participantUid) && request.auth.uid in parentMeeting(meetingId).participantIds)
+              )
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(participantUid)
+          && isValidMeetingParticipant(incoming(), participantUid)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && (
+            isAdmin()
+            || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid)
+            || (
+              isActiveUser()
+              && isOwner(participantUid)
+              && request.auth.uid in parentMeeting(meetingId).participantIds
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'inRoom', 'hasJoined', 'joinedAt', 'leftAt', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(participantUid)
+          && (
+            isAdmin()
+            || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid)
+          );
+      }
+
+      // Subcollection: Real-Time Room Messages (Master Gate)
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(messageId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+        allow list: if isSignedIn()
+          && isValidId(meetingId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+
+        allow create: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(messageId)
+          && isValidMeetingMessage(incoming(), meetingId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && parentMeeting(meetingId).status != 'Completed'
+          && (isAdmin() || isActiveUser())
+          && request.auth.uid in parentMeeting(meetingId).participantIds;
+
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(messageId)
+          && (
+            isAdmin()
+            || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid)
+          );
+      }
+
+      // Subcollection: Speech-to-Text Transcript Segments (Master Gate, Immutable)
+      match /transcripts/{segmentId} {
+        allow get: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(segmentId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+        allow list: if isSignedIn()
+          && isValidId(meetingId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+
+        allow create: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(segmentId)
+          && isValidMeetingTranscript(incoming(), meetingId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && (isAdmin() || isActiveUser())
+          && request.auth.uid in parentMeeting(meetingId).participantIds;
+
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(meetingId) && isValidId(segmentId) && isAdmin();
+      }
+
+      // Subcollection: Generated Minutes of Meeting (Master Gate)
+      match /mom/{momId} {
+        allow get: if isSignedIn()
+          && isValidId(meetingId)
+          && isValidId(momId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+        allow list: if isSignedIn()
+          && isValidId(meetingId)
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+
+        allow create, update: if isSignedIn()
+          && isValidId(meetingId)
+          && momId == 'latest'
+          && isValidMeetingMom(incoming(), meetingId)
+          && incoming().generatedAt == request.time
+          && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && parentMeeting(meetingId).status == 'Completed'
+          && (
+            isAdmin()
+            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
+          );
+
+        allow delete: if isSignedIn() && isValidId(meetingId) && isValidId(momId) && isAdmin();
+      }
+    }
+  }
+}
