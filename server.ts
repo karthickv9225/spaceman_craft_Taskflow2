@@ -6,7 +6,12 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import cors from 'cors';
 import helmet from 'helmet';
 import { createServer as createViteServer } from 'vite';
-import { initializeApp as initializeAdminApp, getApps as getAdminApps, type App as AdminApp } from 'firebase-admin/app';
+import {
+  initializeApp as initializeAdminApp,
+  getApps as getAdminApps,
+  getApp as getAdminApp,
+  type App as AdminApp,
+} from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { GoogleGenAI, Type } from '@google/genai';
 
@@ -15,6 +20,7 @@ const __dirname = path.dirname(__filename);
 
 interface FirebaseClientConfig {
   projectId?: string;
+  firestoreDatabaseId?: string;
   [key: string]: unknown;
 }
 
@@ -40,11 +46,11 @@ function loadFirebaseConfig(): FirebaseClientConfig | null {
 const firebaseConfig = loadFirebaseConfig();
 
 let adminApp: AdminApp | null = null;
+
 if (firebaseConfig && firebaseConfig.projectId) {
-  const existing = getAdminApps();
   adminApp =
-    existing.length > 0
-      ? existing[0]
+    getAdminApps().length > 0
+      ? getAdminApp()
       : initializeAdminApp({ projectId: String(firebaseConfig.projectId) });
 }
 
@@ -126,6 +132,15 @@ function cleanStringList(input: unknown, fallback: string[], maxItems = 30, maxL
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+function parseJsonResponseText(raw: string): Record<string, unknown> {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned) as Record<string, unknown>;
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -139,7 +154,7 @@ async function startServer() {
   );
   app.use(cors());
 
-  // Larger JSON body limit specifically for audio transcription payloads
+  // Session-only audio transcription via Gemini (no Firestore writes on Spark plan)
   app.post(
     '/api/meetings/transcribe',
     express.json({ limit: '25mb' }),
@@ -156,6 +171,10 @@ async function startServer() {
 
       const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
       const cleanMime = normalizeMimeType(req.body?.mimeType);
+      const rawDuration = Number(req.body?.durationSec);
+      const durationSec = Number.isFinite(rawDuration)
+        ? Math.max(0, Math.min(7200, Math.round(rawDuration)))
+        : 0;
 
       if (!audioBase64 || audioBase64.length > 24 * 1024 * 1024) {
         res.status(400).json({ error: 'A valid recorded audio payload (under 18 MB) is required.' });
@@ -185,9 +204,31 @@ async function startServer() {
           },
         });
 
-        const text = String(response.text || '').trim();
+        const text = String(response.text || '').trim().slice(0, 10000);
+        const recordedAt = new Date().toISOString();
+
+        if (!text) {
+          res.json({
+            ok: true,
+            saved: false,
+            sessionOnly: true,
+            emptySpeech: true,
+            text: '',
+            recordedAt,
+            durationSec,
+            source: 'gemini-3.5-transcribe',
+          });
+          return;
+        }
+
         res.json({
+          ok: true,
+          saved: false,
+          sessionOnly: true,
+          emptySpeech: false,
           text,
+          recordedAt,
+          durationSec,
           source: 'gemini-3.5-transcribe',
         });
       } catch (err) {
@@ -207,8 +248,9 @@ async function startServer() {
     },
   );
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
+  // Session-only AI MoM generation from browser-held transcript segments (no Firestore writes)
   app.post('/api/meetings/generate-mom', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const apiKey = getConfiguredGeminiKey();
     if (!apiKey) {
@@ -219,42 +261,52 @@ async function startServer() {
       return;
     }
 
-    const title = String(req.body?.title || '').trim().slice(0, 160);
+    const uid = req.firebaseUser?.uid || '';
+    const meetingId = String(req.body?.meetingId || '').trim().slice(0, 128);
+    const title = String(req.body?.title || '').trim().slice(0, 160) || 'Untitled Meeting';
     const agenda = String(req.body?.agenda || '').trim().slice(0, 2000);
     const meetingDate = String(req.body?.meetingDate || '').trim().slice(0, 30);
     const startTime = String(req.body?.startTime || '').trim().slice(0, 20);
-    const meetingType = String(req.body?.meetingType || '').trim().slice(0, 30);
-    const participants = Array.isArray(req.body?.participants)
-      ? req.body.participants.map((p: unknown) => String(p || '').trim().slice(0, 100)).filter(Boolean).slice(0, 50)
+    const meetingType = req.body?.meetingType === 'In-person' ? 'In-person' : 'Online';
+    const rawParticipants: unknown[] = Array.isArray(req.body?.participants)
+      ? (req.body.participants as unknown[])
       : [];
-    const rawSegments = Array.isArray(req.body?.transcriptSegments) ? req.body.transcriptSegments : [];
+    const participants: string[] = rawParticipants
+      .map((p: unknown) => String(p || '').trim().slice(0, 100))
+      .filter((p) => p.length > 0)
+      .slice(0, 50);
 
+    const rawSegments: unknown[] = Array.isArray(req.body?.transcriptSegments)
+      ? (req.body.transcriptSegments as unknown[])
+      : [];
     const validSegments = rawSegments
-      .map((seg: { speakerName?: unknown; text?: unknown; recordedAt?: unknown }) => ({
-        speakerName: String(seg?.speakerName || 'Participant').trim().slice(0, 100),
-        text: String(seg?.text || '').trim().slice(0, 10000),
-        recordedAt: String(seg?.recordedAt || '').trim().slice(0, 40),
-      }))
-      .filter((seg: { text: string }) => seg.text.length > 0);
+      .slice(0, 200)
+      .map((seg: unknown) => {
+        const s = (seg && typeof seg === 'object' ? seg : {}) as Record<string, unknown>;
+        return {
+          speakerName: String(s.speakerName || 'Participant').trim().slice(0, 100),
+          text: String(s.text || '').trim().slice(0, 10000),
+          recordedAt: String(s.recordedAt || '').trim().slice(0, 40),
+        };
+      })
+      .filter((seg) => seg.text.length > 0);
 
-    const combinedText = validSegments.map((s: { text: string }) => s.text).join(' ').trim();
+    const combinedText = validSegments.map((s) => s.text).join(' ').trim();
     const wordCount = combinedText ? combinedText.split(/\s+/).filter(Boolean).length : 0;
 
     if (validSegments.length === 0 || wordCount === 0) {
-      res.status(400).json({
-        error: 'Minutes of Meeting (MoM) cannot be generated because no meeting transcript is available.',
+      res.json({
+        ok: false,
+        reason: 'unavailable',
+        message:
+          'Minutes of Meeting (MoM) cannot be generated because no meeting transcript was captured in this browser session.',
       });
-      return;
-    }
-
-    if (!title) {
-      res.status(400).json({ error: 'Meeting title is required.' });
       return;
     }
 
     const transcriptBlock = validSegments
       .map(
-        (seg: { speakerName: string; recordedAt: string; text: string }, idx: number) =>
+        (seg, idx) =>
           `[${idx + 1}] ${seg.speakerName}${seg.recordedAt ? ` (${seg.recordedAt})` : ''}: ${seg.text}`,
       )
       .join('\n');
@@ -271,7 +323,7 @@ async function startServer() {
       '',
       `Meeting Title: ${title}`,
       `Date & Time: ${meetingDate || 'Not specified'} ${startTime || ''}`.trim(),
-      `Meeting Type: ${meetingType || 'Online'}`,
+      `Meeting Type: ${meetingType}`,
       `Participants: ${participants.length > 0 ? participants.join(', ') : 'Not listed'}`,
       `Agenda: ${agenda || 'Not discussed'}`,
       '',
@@ -287,7 +339,6 @@ async function startServer() {
         config: {
           systemInstruction:
             'You are a factual corporate meeting secretary. Extract accurate Minutes of Meeting strictly grounded in the provided verbatim transcript. Never fabricate details not present in the transcript.',
-          temperature: 0.1,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -341,7 +392,7 @@ async function startServer() {
       });
 
       const rawJson = String(response.text || '').trim();
-      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      const parsed = parseJsonResponseText(rawJson);
 
       const actionItems = Array.isArray(parsed.actionItems)
         ? parsed.actionItems
@@ -359,7 +410,8 @@ async function startServer() {
             .slice(0, 50)
         : [];
 
-      const mom = {
+      const momPayload = {
+        meetingId,
         meetingTitle: title,
         meetingDateTime: `${meetingDate || 'Not specified'}${startTime ? ' at ' + startTime : ''}`.slice(0, 120),
         participants: participants.length > 0 ? participants : ['Not listed'],
@@ -374,21 +426,22 @@ async function startServer() {
           String(parsed.meetingSummary || '').trim().slice(0, 4000) ||
           'Summary generated from recorded meeting transcript.',
         transcriptWordCount: wordCount,
+        generatedByUid: uid,
+        generatedAt: new Date().toISOString(),
+        sessionOnly: true,
       };
 
-      res.json({ mom });
+      res.json({ ok: true, sessionOnly: true, mom: momPayload });
     } catch (err) {
       console.error('[TaskFlow] MoM generation failed:', err);
-      const msg = err instanceof Error ? err.message : 'MoM generation failed.';
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({
-          error:
-            'AI MoM generation requires GEMINI_API_KEY to be configured in server secrets (Settings -> Secrets).',
-        });
-        return;
-      }
-      res.status(502).json({
-        error: 'Could not generate Minutes of Meeting from the transcript. Please try regenerating.',
+      const rawMsg = err instanceof Error ? err.message : 'MoM generation failed.';
+      const safeErrMsg =
+        rawMsg === 'GEMINI_API_KEY_MISSING'
+          ? 'AI MoM generation requires GEMINI_API_KEY to be configured in server secrets (Settings -> Secrets).'
+          : 'Could not generate Minutes of Meeting from the transcript. Please try regenerating.';
+
+      res.status(rawMsg === 'GEMINI_API_KEY_MISSING' ? 503 : 502).json({
+        error: safeErrMsg,
       });
     }
   });
@@ -400,6 +453,7 @@ async function startServer() {
       firebaseConfigured: Boolean(firebaseConfig && firebaseConfig.projectId),
       projectId: firebaseConfig ? firebaseConfig.projectId : null,
       geminiConfigured: Boolean(getConfiguredGeminiKey()),
+      meetingStorageMode: 'session-only',
     });
   });
 

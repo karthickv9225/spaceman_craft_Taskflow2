@@ -36,15 +36,39 @@ service cloud.firestore {
     }
 
     function isActiveUser() {
-      return isSignedIn() && userDocExists() && userDoc().status == 'Active';
+      return isSignedIn()
+        && userDocExists()
+        && (!('status' in userDoc()) || userDoc().status in ['Active', 'active', 'ACTIVE']);
     }
 
     function isAdmin() {
-      return isActiveUser() && userDoc().role in ['admin', 'Admin', 'administrator', 'Administrator'];
+      return isActiveUser()
+        && ('role' in userDoc())
+        && userDoc().role == 'admin';
     }
 
     function parentMeeting(meetingId) {
       return get(/databases/$(database)/documents/meetings/$(meetingId)).data;
+    }
+
+    function targetUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function targetUserDoc(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data;
+    }
+
+    function participantMatchesUserDoc(data, userId) {
+      return targetUserExists(userId)
+        && ('name' in targetUserDoc(userId))
+        && data.name == targetUserDoc(userId).name
+        && ('role' in targetUserDoc(userId))
+        && data.role == targetUserDoc(userId).role
+        && (
+          ('designation' in targetUserDoc(userId) && data.designation == targetUserDoc(userId).designation)
+          || (!('designation' in targetUserDoc(userId)) && data.designation == '')
+        );
     }
 
     function isValidWorkspaceMeta(data) {
@@ -71,7 +95,7 @@ service cloud.firestore {
         && data.employeeId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
-        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.role in ['admin', 'employee']
         && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
         && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 80
         && data.joiningDate is string && data.joiningDate.size() == 10
@@ -86,7 +110,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['uid', 'name', 'role', 'designation', 'status', 'updatedAt'])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
-        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.role in ['admin', 'employee']
         && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 80
         && data.status in ['Active', 'Inactive']
         && data.updatedAt is timestamp;
@@ -229,7 +253,7 @@ service cloud.firestore {
         ])
         && data.uid is string && data.uid == participantUid && isValidId(data.uid)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
-        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.role in ['admin', 'employee']
         && data.designation is string && data.designation.size() <= 80
         && data.inRoom is bool
         && data.hasJoined is bool
@@ -254,70 +278,6 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    function isValidMeetingTranscript(data, meetingId) {
-      return data.keys().hasAll([
-          'meetingId', 'speakerId', 'speakerName', 'text', 'recordedAt', 'durationSec', 'source', 'createdAt'
-        ])
-        && data.keys().hasOnly([
-          'meetingId', 'speakerId', 'speakerName', 'text', 'recordedAt', 'durationSec', 'source', 'createdAt'
-        ])
-        && data.meetingId is string && data.meetingId == meetingId && isValidId(data.meetingId)
-        && data.speakerId is string && data.speakerId == request.auth.uid && isValidId(data.speakerId)
-        && data.speakerName is string && data.speakerName.size() >= 1 && data.speakerName.size() <= 100
-        && data.text is string && data.text.size() >= 1 && data.text.size() <= 10000
-        && data.recordedAt is string && data.recordedAt.size() >= 1 && data.recordedAt.size() <= 40
-        && (data.durationSec is int || data.durationSec is float) && data.durationSec >= 0 && data.durationSec <= 7200
-        && data.source == 'gemini-3.5-transcribe'
-        && data.createdAt is timestamp;
-    }
-
-    function isValidMeetingMom(data, meetingId) {
-      return data.keys().hasAll([
-          'meetingId', 'meetingTitle', 'meetingDateTime', 'participants', 'agenda',
-          'keyDiscussionPoints', 'importantDecisions', 'suggestions', 'actionItems',
-          'deadlines', 'nextMeetingDate', 'meetingSummary', 'transcriptWordCount',
-          'generatedByUid', 'generatedByName', 'generatedAt'
-        ])
-        && data.keys().hasOnly([
-          'meetingId', 'meetingTitle', 'meetingDateTime', 'participants', 'agenda',
-          'keyDiscussionPoints', 'importantDecisions', 'suggestions', 'actionItems',
-          'deadlines', 'nextMeetingDate', 'meetingSummary', 'transcriptWordCount',
-          'generatedByUid', 'generatedByName', 'generatedAt'
-        ])
-        && data.meetingId is string && data.meetingId == meetingId && isValidId(data.meetingId)
-        && data.meetingTitle is string && data.meetingTitle.size() >= 1 && data.meetingTitle.size() <= 160
-        && data.meetingDateTime is string && data.meetingDateTime.size() >= 1 && data.meetingDateTime.size() <= 120
-        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 50
-        && data.participants[0] is string
-        && data.agenda is string && data.agenda.size() <= 2000
-        && data.keyDiscussionPoints is list && data.keyDiscussionPoints.size() >= 1 && data.keyDiscussionPoints.size() <= 50
-        && data.keyDiscussionPoints[0] is string
-        && data.importantDecisions is list && data.importantDecisions.size() >= 1 && data.importantDecisions.size() <= 50
-        && data.importantDecisions[0] is string
-        && data.suggestions is list && data.suggestions.size() <= 50
-        && (data.suggestions.size() == 0 || data.suggestions[0] is string)
-        && data.actionItems is list && data.actionItems.size() <= 50
-        && (
-          data.actionItems.size() == 0
-          || (
-            data.actionItems[0] is map
-            && data.actionItems[0].keys().hasAll(['item', 'responsiblePerson', 'deadline'])
-            && data.actionItems[0].keys().hasOnly(['item', 'responsiblePerson', 'deadline'])
-            && data.actionItems[0].item is string && data.actionItems[0].item.size() <= 500
-            && data.actionItems[0].responsiblePerson is string && data.actionItems[0].responsiblePerson.size() <= 120
-            && data.actionItems[0].deadline is string && data.actionItems[0].deadline.size() <= 120
-          )
-        )
-        && data.deadlines is list && data.deadlines.size() >= 1 && data.deadlines.size() <= 50
-        && data.deadlines[0] is string
-        && data.nextMeetingDate is string && data.nextMeetingDate.size() >= 1 && data.nextMeetingDate.size() <= 200
-        && data.meetingSummary is string && data.meetingSummary.size() >= 1 && data.meetingSummary.size() <= 4000
-        && (data.transcriptWordCount is int || data.transcriptWordCount is float) && data.transcriptWordCount >= 0
-        && data.generatedByUid is string && data.generatedByUid == request.auth.uid && isValidId(data.generatedByUid)
-        && data.generatedByName is string && data.generatedByName.size() >= 1 && data.generatedByName.size() <= 100
-        && data.generatedAt is timestamp;
-    }
-
     // Singleton workspace initialization lock (non-PII)
     match /meta/{docId} {
       allow get: if docId == 'workspace';
@@ -329,7 +289,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // User profiles & RBAC directory (PII isolated to owner or admin; roles immutable from client)
+    // User profiles & RBAC directory (PII isolated to owner or admin; roles restricted to 'admin' and 'employee')
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
@@ -340,7 +300,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          // Existing admin provisioning an employee or team member account
+          // Existing admin provisioning an employee or admin account
           isAdmin()
           // One-time initial admin bootstrap (atomic with /meta/workspace creation)
           || (
@@ -399,10 +359,18 @@ service cloud.firestore {
           || (
             isOwner(userId)
             && isActiveUser()
+            && ('role' in userDoc())
             && incoming().role == userDoc().role
-            && incoming().status == userDoc().status
+            && (
+              (!('status' in userDoc()) && incoming().status == 'Active')
+              || ('status' in userDoc() && (
+                incoming().status == userDoc().status
+                || (userDoc().status in ['active', 'ACTIVE'] && incoming().status == 'Active')
+              ))
+            )
+            && ('name' in userDoc())
             && incoming().name == userDoc().name
-            && incoming().designation == userDoc().designation
+            && (!('designation' in userDoc()) || userDoc().designation == '' || incoming().designation == userDoc().designation)
           )
         );
 
@@ -567,7 +535,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(activityId) && isAdmin();
     }
 
-    // Company Meetings, Private Rooms, Transcripts & AI MoM
+    // Company Meetings, Private Rooms, Server-Managed Transcripts & AI MoM
     match /meetings/{meetingId} {
       allow get: if isSignedIn()
         && isValidId(meetingId)
@@ -588,8 +556,14 @@ service cloud.firestore {
         && incoming().createdBy == request.auth.uid
         && incoming().status == 'Upcoming'
         && incoming().activeParticipantIds.size() == 0
+        && incoming().startedAt == ''
+        && incoming().endedAt == ''
         && incoming().isRecording == false
+        && incoming().recordingStartedBy == ''
+        && incoming().recordingStartedByName == ''
+        && incoming().recordingConsentMessage == ''
         && incoming().momStatus == 'none'
+        && incoming().momError == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -611,42 +585,108 @@ service cloud.firestore {
               'participantIds', 'participantNames', 'updatedAt'
             ])
           )
-          // Action 2: Invited participant joins meeting room
+          // Action 2: Invited participant joins meeting room (may only add self to activeParticipantIds)
           || (
             (isAdmin() || isActiveUser())
             && request.auth.uid in existing().participantIds
             && existing().status != 'Completed'
             && incoming().status == 'Ongoing'
             && request.auth.uid in incoming().activeParticipantIds
+            && incoming().activeParticipantIds.hasAll(existing().activeParticipantIds)
+            && (
+              (
+                !(request.auth.uid in existing().activeParticipantIds)
+                && incoming().activeParticipantIds.size() == existing().activeParticipantIds.size() + 1
+              )
+              || (
+                request.auth.uid in existing().activeParticipantIds
+                && incoming().activeParticipantIds.size() == existing().activeParticipantIds.size()
+              )
+            )
+            && (existing().startedAt == '' || incoming().startedAt == existing().startedAt)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'activeParticipantIds', 'status', 'startedAt', 'updatedAt'
             ])
           )
-          // Action 3: Invited participant leaves meeting room (auto-completes when last participant leaves)
+          // Action 3: Active participant leaves meeting room (may only remove self; auto-completes only when last active participant leaves)
           || (
             (isAdmin() || isActiveUser())
             && request.auth.uid in existing().participantIds
+            && request.auth.uid in existing().activeParticipantIds
             && existing().status != 'Completed'
             && !(request.auth.uid in incoming().activeParticipantIds)
+            && existing().activeParticipantIds.hasAll(incoming().activeParticipantIds)
+            && incoming().activeParticipantIds.size() == existing().activeParticipantIds.size() - 1
             && (
-              (incoming().activeParticipantIds.size() > 0 && incoming().status == existing().status)
-              || (incoming().activeParticipantIds.size() == 0 && incoming().status == 'Completed' && incoming().isRecording == false)
+              (
+                incoming().activeParticipantIds.size() > 0
+                && incoming().status == existing().status
+                && incoming().endedAt == existing().endedAt
+                && (
+                  (
+                    existing().recordingStartedBy == request.auth.uid
+                    && incoming().isRecording == false
+                    && incoming().recordingStartedBy == ''
+                    && incoming().recordingStartedByName == ''
+                    && incoming().recordingConsentMessage == ''
+                  )
+                  || (
+                    existing().recordingStartedBy != request.auth.uid
+                    && incoming().isRecording == existing().isRecording
+                    && incoming().recordingStartedBy == existing().recordingStartedBy
+                    && incoming().recordingStartedByName == existing().recordingStartedByName
+                    && incoming().recordingConsentMessage == existing().recordingConsentMessage
+                  )
+                )
+              )
+              || (
+                incoming().activeParticipantIds.size() == 0
+                && incoming().status == 'Completed'
+                && incoming().endedAt != ''
+                && incoming().isRecording == false
+                && incoming().recordingStartedBy == ''
+                && incoming().recordingStartedByName == ''
+                && incoming().recordingConsentMessage == ''
+              )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'activeParticipantIds', 'status', 'endedAt', 'isRecording',
               'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
             ])
           )
-          // Action 4: Invited participant starts or stops recording in active meeting
+          // Action 4: Active participant in room starts recording (with consent notice, no impersonation) or stops authorized recording
           || (
             (isAdmin() || isActiveUser())
             && request.auth.uid in existing().participantIds
+            && request.auth.uid in existing().activeParticipantIds
             && existing().status != 'Completed'
+            && (
+              (
+                existing().isRecording == false
+                && incoming().isRecording == true
+                && incoming().recordingStartedBy == request.auth.uid
+                && incoming().recordingStartedByName.size() >= 1
+                && (!('name' in userDoc()) || userDoc().name == '' || incoming().recordingStartedByName == userDoc().name)
+                && incoming().recordingConsentMessage.size() >= 10
+              )
+              || (
+                existing().isRecording == true
+                && incoming().isRecording == false
+                && (
+                  isAdmin()
+                  || existing().createdBy == request.auth.uid
+                  || existing().recordingStartedBy == request.auth.uid
+                )
+                && incoming().recordingStartedBy == ''
+                && incoming().recordingStartedByName == ''
+                && incoming().recordingConsentMessage == ''
+              )
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'isRecording', 'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
             ])
           )
-          // Action 5: Admin, creator, or active participant ends meeting
+          // Action 5: Admin, creator, or active participant explicitly ends meeting
           || (
             (
               isAdmin()
@@ -655,19 +695,14 @@ service cloud.firestore {
             && existing().status != 'Completed'
             && incoming().status == 'Completed'
             && incoming().activeParticipantIds.size() == 0
+            && incoming().endedAt != ''
             && incoming().isRecording == false
+            && incoming().recordingStartedBy == ''
+            && incoming().recordingStartedByName == ''
+            && incoming().recordingConsentMessage == ''
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'activeParticipantIds', 'endedAt', 'isRecording',
               'recordingStartedBy', 'recordingStartedByName', 'recordingConsentMessage', 'updatedAt'
-            ])
-          )
-          // Action 6: Admin or invited participant updates MoM generation status on completed meeting
-          || (
-            (isAdmin() || (isActiveUser() && request.auth.uid in existing().participantIds))
-            && existing().status == 'Completed'
-            && incoming().status == 'Completed'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'momStatus', 'momError', 'updatedAt'
             ])
           )
         );
@@ -676,7 +711,7 @@ service cloud.firestore {
         && isValidId(meetingId)
         && (isAdmin() || (isActiveUser() && existing().createdBy == request.auth.uid));
 
-      // Subcollection: Invited Participant Room Presence (Master Gate)
+      // Subcollection: Invited Participant Room Presence (verified against /users/{participantUid}; participants manage only own presence)
       match /participants/{participantUid} {
         allow get: if isSignedIn()
           && isValidId(meetingId)
@@ -696,16 +731,23 @@ service cloud.firestore {
           && isValidId(meetingId)
           && isValidId(participantUid)
           && isValidMeetingParticipant(incoming(), participantUid)
+          && participantMatchesUserDoc(incoming(), participantUid)
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/meetings/$(meetingId))
+          && parentMeeting(meetingId).status != 'Completed'
+          && participantUid in parentMeeting(meetingId).participantIds
           && (
-            isAdmin()
+            (
+              (isAdmin() || isActiveUser())
+              && isOwner(participantUid)
+              && request.auth.uid in parentMeeting(meetingId).participantIds
+            )
             || (
-              isActiveUser()
-              && (
-                parentMeeting(meetingId).createdBy == request.auth.uid
-                || (isOwner(participantUid) && request.auth.uid in parentMeeting(meetingId).participantIds)
-              )
+              (isAdmin() || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid))
+              && incoming().inRoom == false
+              && incoming().hasJoined == false
+              && incoming().joinedAt == ''
+              && incoming().leftAt == ''
             )
           );
 
@@ -714,17 +756,27 @@ service cloud.firestore {
           && isValidId(participantUid)
           && isValidMeetingParticipant(incoming(), participantUid)
           && incoming().uid == existing().uid
+          && incoming().name == existing().name
+          && incoming().role == existing().role
+          && incoming().designation == existing().designation
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/meetings/$(meetingId))
           && (
-            isAdmin()
-            || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid)
-            || (
-              isActiveUser()
+            (
+              (isAdmin() || isActiveUser())
               && isOwner(participantUid)
               && request.auth.uid in parentMeeting(meetingId).participantIds
+              && parentMeeting(meetingId).status != 'Completed'
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'inRoom', 'hasJoined', 'joinedAt', 'leftAt', 'updatedAt'
+              ])
+            )
+            || (
+              (isAdmin() || (isActiveUser() && parentMeeting(meetingId).createdBy == request.auth.uid))
+              && parentMeeting(meetingId).status != 'Completed'
+              && incoming().inRoom == false
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'inRoom', 'leftAt', 'updatedAt'
               ])
             )
           );
@@ -738,7 +790,7 @@ service cloud.firestore {
           );
       }
 
-      // Subcollection: Real-Time Room Messages (Master Gate)
+      // Subcollection: Real-Time Room Messages (Master Gate; anti-impersonation enforced)
       match /messages/{messageId} {
         allow get: if isSignedIn()
           && isValidId(meetingId)
@@ -762,7 +814,12 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/meetings/$(meetingId))
           && parentMeeting(meetingId).status != 'Completed'
           && (isAdmin() || isActiveUser())
-          && request.auth.uid in parentMeeting(meetingId).participantIds;
+          && request.auth.uid in parentMeeting(meetingId).participantIds
+          && (
+            (incoming().senderRole == 'admin' && isAdmin())
+            || (incoming().senderRole == 'employee' && !isAdmin())
+          )
+          && (!('name' in userDoc()) || userDoc().name == '' || incoming().senderName == userDoc().name);
 
         allow update: if false;
         allow delete: if isSignedIn()
@@ -774,7 +831,7 @@ service cloud.firestore {
           );
       }
 
-      // Subcollection: Speech-to-Text Transcript Segments (Master Gate, Immutable)
+      // Subcollection: Speech-to-Text Transcript Segments (Read-only for clients; written exclusively by trusted backend via Admin SDK)
       match /transcripts/{segmentId} {
         allow get: if isSignedIn()
           && isValidId(meetingId)
@@ -790,20 +847,11 @@ service cloud.firestore {
             || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
           );
 
-        allow create: if isSignedIn()
-          && isValidId(meetingId)
-          && isValidId(segmentId)
-          && isValidMeetingTranscript(incoming(), meetingId)
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId))
-          && (isAdmin() || isActiveUser())
-          && request.auth.uid in parentMeeting(meetingId).participantIds;
-
-        allow update: if false;
+        allow create, update: if false;
         allow delete: if isSignedIn() && isValidId(meetingId) && isValidId(segmentId) && isAdmin();
       }
 
-      // Subcollection: Generated Minutes of Meeting (Master Gate)
+      // Subcollection: Generated Minutes of Meeting (Read-only for clients; generated and written exclusively by trusted backend via Admin SDK)
       match /mom/{momId} {
         allow get: if isSignedIn()
           && isValidId(meetingId)
@@ -819,18 +867,7 @@ service cloud.firestore {
             || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
           );
 
-        allow create, update: if isSignedIn()
-          && isValidId(meetingId)
-          && momId == 'latest'
-          && isValidMeetingMom(incoming(), meetingId)
-          && incoming().generatedAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId))
-          && parentMeeting(meetingId).status == 'Completed'
-          && (
-            isAdmin()
-            || (isActiveUser() && request.auth.uid in parentMeeting(meetingId).participantIds)
-          );
-
+        allow create, update: if false;
         allow delete: if isSignedIn() && isValidId(meetingId) && isValidId(momId) && isAdmin();
       }
     }

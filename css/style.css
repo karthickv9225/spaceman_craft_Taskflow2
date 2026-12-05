@@ -2220,6 +2220,16 @@ textarea.form-control {
   background-color: var(--bg-surface);
 }
 
+.meet-card.is-clickable {
+  cursor: pointer;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.meet-card.is-clickable:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
 .meet-card-main {
   min-width: 0;
   flex: 1;

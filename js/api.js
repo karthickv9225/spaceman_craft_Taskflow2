@@ -212,44 +212,6 @@ function mapMeetingMessageDoc(snap) {
   };
 }
 
-function mapMeetingTranscriptDoc(snap) {
-  const data = snap.data() || {};
-  return {
-    id: snap.id,
-    meetingId: data.meetingId || '',
-    speakerId: data.speakerId || '',
-    speakerName: data.speakerName || '',
-    text: data.text || '',
-    recordedAt: toIso(data.recordedAt),
-    durationSec: Number(data.durationSec || 0),
-    source: data.source || 'gemini-3.5-transcribe',
-    createdAt: toIso(data.createdAt)
-  };
-}
-
-function mapMeetingMomDoc(snap) {
-  const data = snap.data() || {};
-  return {
-    id: snap.id,
-    meetingId: data.meetingId || '',
-    meetingTitle: data.meetingTitle || '',
-    meetingDateTime: data.meetingDateTime || '',
-    participants: Array.isArray(data.participants) ? data.participants : [],
-    agenda: data.agenda || 'Not discussed',
-    keyDiscussionPoints: Array.isArray(data.keyDiscussionPoints) ? data.keyDiscussionPoints : ['Not discussed'],
-    importantDecisions: Array.isArray(data.importantDecisions) ? data.importantDecisions : ['Not discussed'],
-    suggestions: Array.isArray(data.suggestions) ? data.suggestions : ['Not discussed'],
-    actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
-    deadlines: Array.isArray(data.deadlines) ? data.deadlines : ['Not discussed'],
-    nextMeetingDate: data.nextMeetingDate || 'Not discussed',
-    meetingSummary: data.meetingSummary || '',
-    transcriptWordCount: Number(data.transcriptWordCount || 0),
-    generatedByUid: data.generatedByUid || '',
-    generatedByName: data.generatedByName || '',
-    generatedAt: toIso(data.generatedAt)
-  };
-}
-
 function sortDescByCreatedAt(items) {
   return [...items].sort((a, b) => {
     const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
@@ -427,18 +389,21 @@ export async function logout() {
   await signOut(auth);
 }
 
-async function fetchUserDocFresh(uid) {
-  const userRef = doc(db, 'users', uid);
+async function fetchDocFresh(docRef) {
   try {
-    return await getDocFromServer(userRef);
+    return await getDocFromServer(docRef);
   } catch (err) {
     const code = err && err.code ? err.code : '';
     const msg = err && err.message ? err.message : '';
     if (code === 'unavailable' || msg.includes('offline')) {
-      return await getDoc(userRef);
+      return await getDoc(docRef);
     }
     throw err;
   }
+}
+
+async function fetchUserDocFresh(uid) {
+  return fetchDocFresh(doc(db, 'users', uid));
 }
 
 export async function getMe() {
@@ -748,17 +713,19 @@ export function subscribeMeetings(session, onData, onError) {
     },
     (err) => {
       if (onError) onError(err);
-      else handleFirestoreError(err, OperationType.LIST, 'meetings');
+      else handleFirestoreError(err, OperationType.LIST, 'meetings', 'subscribeMeetings');
     }
   );
 }
 
 export function subscribeMeetingRoom(meetingId, onData, onError) {
+  const meetingPath = `meetings/${meetingId}`;
+  const participantsPath = `meetings/${meetingId}/participants`;
+  const messagesPath = `meetings/${meetingId}/messages`;
+
   let meetingState = undefined;
   let participantsState = [];
   let messagesState = [];
-  let transcriptsState = [];
-  let momState = null;
   let meetingLoaded = false;
 
   const emit = () => {
@@ -770,13 +737,27 @@ export function subscribeMeetingRoom(meetingId, onData, onError) {
         return a.name.localeCompare(b.name);
       }),
       messages: sortAscByCreatedAt(messagesState),
-      transcripts: [...transcriptsState].sort((a, b) => {
-        const tA = a.recordedAt ? new Date(a.recordedAt).getTime() : 0;
-        const tB = b.recordedAt ? new Date(b.recordedAt).getTime() : 0;
-        return tA - tB;
-      }),
-      mom: momState
+      // Transcripts and MoM are session-only (held in browser memory, never read from Firestore)
+      transcripts: [],
+      mom: null
     });
+  };
+
+  const reportListenerError = (err, operationType, path) => {
+    try {
+      handleFirestoreError(err, operationType, path, 'subscribeMeetingRoom');
+    } catch (wrappedErr) {
+      if (wrappedErr && typeof wrappedErr === 'object') {
+        wrappedErr.firestorePath = path;
+        wrappedErr.operationType = operationType;
+        wrappedErr.functionName = 'subscribeMeetingRoom';
+      }
+      if (typeof onError === 'function') {
+        onError(wrappedErr);
+      } else {
+        throw wrappedErr;
+      }
+    }
   };
 
   const unsubMeeting = onSnapshot(
@@ -787,7 +768,7 @@ export function subscribeMeetingRoom(meetingId, onData, onError) {
       emit();
     },
     (err) => {
-      if (onError) onError(err);
+      reportListenerError(err, OperationType.GET, meetingPath);
     }
   );
 
@@ -798,7 +779,7 @@ export function subscribeMeetingRoom(meetingId, onData, onError) {
       emit();
     },
     (err) => {
-      if (onError) onError(err);
+      reportListenerError(err, OperationType.LIST, participantsPath);
     }
   );
 
@@ -809,29 +790,7 @@ export function subscribeMeetingRoom(meetingId, onData, onError) {
       emit();
     },
     (err) => {
-      if (onError) onError(err);
-    }
-  );
-
-  const unsubTranscripts = onSnapshot(
-    query(collection(db, 'meetings', meetingId, 'transcripts'), orderBy('createdAt', 'asc')),
-    (snap) => {
-      transcriptsState = snap.docs.map(mapMeetingTranscriptDoc);
-      emit();
-    },
-    (err) => {
-      if (onError) onError(err);
-    }
-  );
-
-  const unsubMom = onSnapshot(
-    doc(db, 'meetings', meetingId, 'mom', 'latest'),
-    (snap) => {
-      momState = snap.exists() ? mapMeetingMomDoc(snap) : null;
-      emit();
-    },
-    (err) => {
-      if (onError) onError(err);
+      reportListenerError(err, OperationType.LIST, messagesPath);
     }
   );
 
@@ -839,8 +798,6 @@ export function subscribeMeetingRoom(meetingId, onData, onError) {
     unsubMeeting();
     unsubParticipants();
     unsubMessages();
-    unsubTranscripts();
-    unsubMom();
   };
 }
 
@@ -949,6 +906,9 @@ export async function createEmployee(payload) {
   if (!name || !email || !designation || !role || password.length < 6) {
     throw new Error('Please fill in all required employee fields (password min 6 chars).');
   }
+  if (role !== 'admin' && role !== 'employee') {
+    throw new Error('Role must be "admin" or "employee".');
+  }
 
   const usersSnap = await getDocs(collection(db, 'users'));
   const allUsers = usersSnap.docs.map(mapUserDoc);
@@ -1015,6 +975,10 @@ export async function updateEmployee(uid, updates) {
     const nextRole = hasRoleUpdate
       ? normalizeRoleValue(updates.role, current.role || 'employee')
       : (current.role || 'employee');
+
+    if (nextRole !== 'admin' && nextRole !== 'employee') {
+      throw new Error('Role must be "admin" or "employee".');
+    }
 
     if (auth.currentUser && uid === auth.currentUser.uid && nextRole !== current.role) {
       throw new Error('You cannot change your own role.');
@@ -1438,12 +1402,18 @@ function buildParticipantRoster(rawSelectedIds, directoryMembers, session) {
   (directoryMembers || []).forEach((m) => {
     if (m && m.uid) memberMap.set(m.uid, m);
   });
-  if (session && session.uid && !memberMap.has(session.uid)) {
+  if (session && session.uid) {
+    const existingMember = memberMap.get(session.uid);
     memberMap.set(session.uid, {
       uid: session.uid,
-      name: clampString(session.name, 100) || 'Team Member',
-      role: clampString(session.role, 80) || 'employee',
-      designation: clampString(session.designation, 80) || ''
+      name: clampString(session.name, 100) || (existingMember && clampString(existingMember.name, 100)) || 'Team Member',
+      role: normalizeRoleValue(session.role, (existingMember && existingMember.role) || 'employee'),
+      designation:
+        typeof session.designation === 'string' && session.designation.trim() !== ''
+          ? clampString(session.designation, 80)
+          : session.designation === ''
+            ? ''
+            : clampString(existingMember && existingMember.designation, 80) || ''
     });
   }
 
@@ -1465,14 +1435,14 @@ function buildParticipantRoster(rawSelectedIds, directoryMembers, session) {
     const m = memberMap.get(uid);
     const mName = m ? clampString(m.name, 100) : '';
     const selfName = session && session.uid === uid ? clampString(session.name, 100) : '';
-    return mName || selfName || 'Participant';
+    return selfName || mName || 'Participant';
   });
   const participantEntries = limitedIds.map((uid, idx) => {
     const m = memberMap.get(uid);
     return {
       uid,
       name: participantNames[idx],
-      role: clampString(m && m.role, 80) || 'employee',
+      role: isAdminRole(m && m.role) ? 'admin' : 'employee',
       designation: clampString(m && m.designation, 80) || ''
     };
   });
@@ -1547,45 +1517,204 @@ export async function createMeeting(payload, directoryMembers, session) {
   try {
     await setDoc(meetingRef, meetingPayload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingRef.id}`);
+    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingRef.id}`, 'createMeeting');
   }
 
   try {
-    const batch = writeBatch(db);
-    participantEntries.forEach((p) => {
-      batch.set(doc(db, 'meetings', meetingRef.id, 'participants', p.uid), {
-        uid: p.uid,
-        name: p.name,
-        role: p.role,
-        designation: p.designation,
-        inRoom: false,
-        hasJoined: false,
-        joinedAt: '',
-        leftAt: '',
-        updatedAt: serverTimestamp()
+    for (let i = 0; i < participantEntries.length; i += 10) {
+      const batch = writeBatch(db);
+      participantEntries.slice(i, i + 10).forEach((p) => {
+        batch.set(doc(db, 'meetings', meetingRef.id, 'participants', p.uid), {
+          uid: p.uid,
+          name: p.name,
+          role: p.role,
+          designation: p.designation,
+          inRoom: false,
+          hasJoined: false,
+          joinedAt: '',
+          leftAt: '',
+          updatedAt: serverTimestamp()
+        });
       });
-    });
-    await batch.commit();
+      await batch.commit();
+    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingRef.id}/participants`);
+    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingRef.id}/participants`, 'createMeeting');
   }
 
   return { id: meetingRef.id, meetingCode };
 }
 
-export async function updateMeeting(meetingId, payload, directoryMembers, session) {
-  let existing;
-  try {
-    const snap = await getDoc(doc(db, 'meetings', meetingId));
-    if (!snap.exists()) throw new Error('Meeting not found.');
-    existing = mapMeetingDoc(snap);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+const REQUIRED_MEETING_FIELDS = [
+  'meetingCode',
+  'title',
+  'agenda',
+  'meetingDate',
+  'startTime',
+  'meetingType',
+  'meetUrl',
+  'status',
+  'createdBy',
+  'createdByName',
+  'participantIds',
+  'participantNames',
+  'activeParticipantIds',
+  'startedAt',
+  'endedAt',
+  'isRecording',
+  'recordingStartedBy',
+  'recordingStartedByName',
+  'recordingConsentMessage',
+  'momStatus',
+  'momError',
+  'createdAt',
+  'updatedAt'
+];
+
+function isFirestoreTimestampValue(val) {
+  return Boolean(val && typeof val === 'object' && typeof val.toDate === 'function');
+}
+
+function inspectMeetingDocCompatibility(raw, meetingId) {
+  const issues = [];
+  if (!raw || typeof raw !== 'object') {
+    throw new Error(`Meeting document meetings/${meetingId} has invalid data.`);
   }
 
-  if (existing.status === 'Completed') {
+  const missingKeys = REQUIRED_MEETING_FIELDS.filter((k) => !(k in raw));
+  if (missingKeys.length > 0) {
+    issues.push(`missing required field(s): ${missingKeys.join(', ')}`);
+  }
+
+  const extraKeys = Object.keys(raw).filter((k) => !REQUIRED_MEETING_FIELDS.includes(k));
+  if (extraKeys.length > 0) {
+    issues.push(`unexpected field(s): ${extraKeys.join(', ')}`);
+  }
+
+  if (typeof raw.meetingCode !== 'string' || !ID_PATTERN.test(raw.meetingCode) || raw.meetingCode.length > 32) {
+    issues.push('invalid meetingCode');
+  }
+  if (typeof raw.title !== 'string' || raw.title.length < 1 || raw.title.length > 160) {
+    issues.push('invalid title');
+  }
+  if (typeof raw.agenda !== 'string' || raw.agenda.length > 2000) {
+    issues.push('invalid agenda');
+  }
+  if (typeof raw.meetingDate !== 'string' || !DATE_PATTERN.test(raw.meetingDate)) {
+    issues.push('invalid meetingDate');
+  }
+  if (typeof raw.startTime !== 'string' || !TIME_PATTERN.test(raw.startTime)) {
+    issues.push('invalid startTime');
+  }
+  if (raw.meetingType !== 'Online' && raw.meetingType !== 'In-person') {
+    issues.push('invalid meetingType');
+  }
+  if (typeof raw.meetUrl !== 'string' || raw.meetUrl.length > 500 || (raw.meetUrl !== '' && !/^https?:\/\/.+/.test(raw.meetUrl))) {
+    issues.push('invalid meetUrl');
+  }
+  if (raw.status !== 'Upcoming' && raw.status !== 'Ongoing' && raw.status !== 'Completed') {
+    issues.push(`invalid status (${String(raw.status)})`);
+  }
+  if (typeof raw.createdBy !== 'string' || !ID_PATTERN.test(raw.createdBy) || raw.createdBy.length > 128) {
+    issues.push('invalid createdBy');
+  }
+  if (typeof raw.createdByName !== 'string' || raw.createdByName.length < 1 || raw.createdByName.length > 100) {
+    issues.push('invalid createdByName');
+  }
+  if (
+    !Array.isArray(raw.participantIds) ||
+    raw.participantIds.length < 1 ||
+    raw.participantIds.length > 50 ||
+    typeof raw.participantIds[0] !== 'string' ||
+    !raw.participantIds.includes(raw.createdBy)
+  ) {
+    issues.push('invalid participantIds');
+  }
+  if (
+    !Array.isArray(raw.participantNames) ||
+    raw.participantNames.length < 1 ||
+    raw.participantNames.length > 50 ||
+    typeof raw.participantNames[0] !== 'string' ||
+    (Array.isArray(raw.participantIds) && raw.participantNames.length !== raw.participantIds.length)
+  ) {
+    issues.push('invalid participantNames');
+  }
+  if (
+    !Array.isArray(raw.activeParticipantIds) ||
+    raw.activeParticipantIds.length > 50 ||
+    (raw.activeParticipantIds.length > 0 && typeof raw.activeParticipantIds[0] !== 'string')
+  ) {
+    issues.push('invalid activeParticipantIds');
+  }
+  if (typeof raw.startedAt !== 'string' || raw.startedAt.length > 40) {
+    issues.push('startedAt must be a string (<= 40 chars)');
+  }
+  if (typeof raw.endedAt !== 'string' || raw.endedAt.length > 40) {
+    issues.push('endedAt must be a string (<= 40 chars)');
+  }
+  if (typeof raw.isRecording !== 'boolean') {
+    issues.push('invalid isRecording');
+  }
+  if (
+    typeof raw.recordingStartedBy !== 'string' ||
+    raw.recordingStartedBy.length > 128 ||
+    (raw.recordingStartedBy !== '' && !ID_PATTERN.test(raw.recordingStartedBy))
+  ) {
+    issues.push('invalid recordingStartedBy');
+  }
+  if (typeof raw.recordingStartedByName !== 'string' || raw.recordingStartedByName.length > 100) {
+    issues.push('invalid recordingStartedByName');
+  }
+  if (typeof raw.recordingConsentMessage !== 'string' || raw.recordingConsentMessage.length > 300) {
+    issues.push('invalid recordingConsentMessage');
+  }
+  if (!['none', 'generating', 'generated', 'unavailable', 'error'].includes(raw.momStatus)) {
+    issues.push(`invalid momStatus (${String(raw.momStatus)})`);
+  }
+  if (typeof raw.momError !== 'string' || raw.momError.length > 500) {
+    issues.push('invalid momError');
+  }
+  if (!isFirestoreTimestampValue(raw.createdAt)) {
+    issues.push('createdAt must be a Firestore Timestamp');
+  }
+  if (!isFirestoreTimestampValue(raw.updatedAt)) {
+    issues.push('updatedAt must be a Firestore Timestamp');
+  }
+
+  if (issues.length > 0) {
+    throw new Error(
+      `Meeting document meetings/${meetingId} does not match Firestore schema rules (${issues.join('; ')}).`
+    );
+  }
+}
+
+export async function updateMeeting(meetingId, payload, directoryMembers, session) {
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
+  }
+
+  const meetingPath = `meetings/${meetingId}`;
+  const participantsPath = `meetings/${meetingId}/participants`;
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'updateMeeting');
+  }
+  if (!existingSnap.exists()) {
+    throw new Error('Meeting not found.');
+  }
+  const existingRaw = existingSnap.data() || {};
+  const existing = mapMeetingDoc(existingSnap);
+
+  if (existing.status === 'Completed' || existingRaw.status === 'Completed') {
     throw new Error('Completed meetings cannot be edited.');
   }
+  if (!isAdminRole(session && session.role) && existingRaw.createdBy !== actorUid) {
+    throw new Error('Only an Administrator or the meeting organizer can edit this meeting.');
+  }
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
 
   const title = clampString(payload && payload.title, 160);
   const agenda = clampString(payload && payload.agenda, 2000);
@@ -1625,15 +1754,26 @@ export async function updateMeeting(meetingId, payload, directoryMembers, sessio
       participantNames: roster.participantNames,
       updatedAt: serverTimestamp()
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, meetingPath, 'updateMeeting');
+  }
 
-    const existingPartsSnap = await getDocs(collection(db, 'meetings', meetingId, 'participants'));
-    const existingIds = new Set(existingPartsSnap.docs.map((d) => d.id));
-    const nextIds = new Set(roster.participantIds);
-    const batch = writeBatch(db);
+  let existingPartsSnap;
+  try {
+    existingPartsSnap = await getDocs(collection(db, 'meetings', meetingId, 'participants'));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, participantsPath, 'updateMeeting');
+  }
 
-    roster.participantEntries.forEach((p) => {
-      if (!existingIds.has(p.uid)) {
-        batch.set(doc(db, 'meetings', meetingId, 'participants', p.uid), {
+  const existingIds = new Set(existingPartsSnap.docs.map((d) => d.id));
+  const nextIds = new Set(roster.participantIds);
+
+  const toCreate = roster.participantEntries.filter((p) => !existingIds.has(p.uid));
+  try {
+    for (let i = 0; i < toCreate.length; i += 10) {
+      const createBatch = writeBatch(db);
+      toCreate.slice(i, i + 10).forEach((p) => {
+        createBatch.set(doc(db, 'meetings', meetingId, 'participants', p.uid), {
           uid: p.uid,
           name: p.name,
           role: p.role,
@@ -1644,48 +1784,126 @@ export async function updateMeeting(meetingId, payload, directoryMembers, sessio
           leftAt: '',
           updatedAt: serverTimestamp()
         });
-      }
-    });
-    existingPartsSnap.docs.forEach((d) => {
-      if (!nextIds.has(d.id)) {
-        batch.delete(d.ref);
-      }
-    });
-    await batch.commit();
+      });
+      await createBatch.commit();
+    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+    handleFirestoreError(err, OperationType.CREATE, participantsPath, 'updateMeeting');
+  }
+
+  const toDelete = existingPartsSnap.docs.filter((d) => !nextIds.has(d.id));
+  if (toDelete.length > 0) {
+    try {
+      const deleteBatch = writeBatch(db);
+      toDelete.forEach((d) => deleteBatch.delete(d.ref));
+      await deleteBatch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, participantsPath, 'updateMeeting');
+    }
   }
 }
 
 export async function joinMeetingRoom(meetingId, session) {
-  const nowIso = new Date().toISOString();
-  let existing;
-  try {
-    const snap = await getDoc(doc(db, 'meetings', meetingId));
-    if (!snap.exists()) throw new Error('Meeting not found.');
-    existing = mapMeetingDoc(snap);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
   }
 
-  if (existing.status === 'Completed') {
+  const nowIso = new Date().toISOString();
+  const meetingPath = `meetings/${meetingId}`;
+  const participantPath = `meetings/${meetingId}/participants/${actorUid}`;
+  const userPath = `users/${actorUid}`;
+
+  let existingSnap;
+  try {
+    existingSnap = await fetchDocFresh(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'joinMeetingRoom');
+  }
+  if (!existingSnap.exists()) {
+    throw new Error('Meeting not found.');
+  }
+
+  const existingRaw = existingSnap.data() || {};
+  const existing = mapMeetingDoc(existingSnap);
+
+  if (existing.status === 'Completed' || existingRaw.status === 'Completed') {
     throw new Error('This meeting has already been completed.');
   }
 
-  const nextActive = Array.from(new Set([...(existing.activeParticipantIds || []), session.uid]));
+  const rawParticipantIds = Array.isArray(existingRaw.participantIds) ? existingRaw.participantIds : [];
+  if (!rawParticipantIds.includes(actorUid)) {
+    throw new Error(
+      'You are not listed as an invited participant for this meeting. Ask the meeting organizer or an Admin to add you before joining.'
+    );
+  }
+
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
+
+  let userSnap;
+  try {
+    userSnap = await fetchUserDocFresh(actorUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, userPath, 'joinMeetingRoom');
+  }
+  if (!userSnap.exists()) {
+    throw new Error(`Your user profile (${userPath}) was not found in Firestore.`);
+  }
+  const rawUser = userSnap.data() || {};
+  if (rawUser.status !== 'Active') {
+    throw new Error(
+      `Your account status is "${String(rawUser.status || 'missing')}" — Firestore rules require status == "Active".`
+    );
+  }
+
+  const partRef = doc(db, 'meetings', meetingId, 'participants', actorUid);
+  let partSnap;
+  try {
+    partSnap = await fetchDocFresh(partRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, participantPath, 'joinMeetingRoom');
+  }
+
+  // Match Firestore rule identity invariants exactly (role == 'admin' / 'employee', exact userDoc name & designation)
+  const exactRole = rawUser.role === 'admin' ? 'admin' : 'employee';
+  const exactName =
+    typeof rawUser.name === 'string' && rawUser.name.length >= 1 && rawUser.name.length <= 100
+      ? rawUser.name
+      : clampString(session && session.name, 100) || 'Participant';
+  const exactDesignation =
+    typeof rawUser.designation === 'string'
+      ? rawUser.designation.slice(0, 80)
+      : clampString(session && session.designation, 80) || '';
+
+  const rawActiveIds = Array.isArray(existingRaw.activeParticipantIds)
+    ? existingRaw.activeParticipantIds
+    : [];
+  const nextActive = Array.from(
+    new Set(rawActiveIds.includes(actorUid) ? rawActiveIds : [...rawActiveIds, actorUid])
+  );
+
+  // Preserve raw Firestore startedAt value when non-empty to satisfy rule equality check
+  const rawStartedAt = existingRaw.startedAt;
+  const nextStartedAt =
+    rawStartedAt === undefined || rawStartedAt === null || rawStartedAt === ''
+      ? nowIso
+      : rawStartedAt;
+
+  const msgRef = doc(collection(db, 'meetings', meetingId, 'messages'));
+  const messagePath = `meetings/${meetingId}/messages/${msgRef.id}`;
+  const partAction = partSnap.exists() ? 'update' : 'create';
 
   try {
-    await updateDoc(doc(db, 'meetings', meetingId), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'meetings', meetingId), {
       activeParticipantIds: nextActive,
       status: 'Ongoing',
-      startedAt: existing.startedAt || nowIso,
+      startedAt: nextStartedAt,
       updatedAt: serverTimestamp()
     });
 
-    const partRef = doc(db, 'meetings', meetingId, 'participants', session.uid);
-    const partSnap = await getDoc(partRef);
     if (partSnap.exists()) {
-      await updateDoc(partRef, {
+      batch.update(partRef, {
         inRoom: true,
         hasJoined: true,
         joinedAt: nowIso,
@@ -1693,11 +1911,11 @@ export async function joinMeetingRoom(meetingId, session) {
         updatedAt: serverTimestamp()
       });
     } else {
-      await setDoc(partRef, {
-        uid: session.uid,
-        name: clampString(session.name, 100) || 'Participant',
-        role: clampString(session.role, 80) || 'employee',
-        designation: clampString(session.designation, 80) || '',
+      batch.set(partRef, {
+        uid: actorUid,
+        name: exactName,
+        role: exactRole,
+        designation: exactDesignation,
         inRoom: true,
         hasJoined: true,
         joinedAt: nowIso,
@@ -1706,152 +1924,306 @@ export async function joinMeetingRoom(meetingId, session) {
       });
     }
 
-    await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
+    batch.set(msgRef, {
       meetingId,
-      senderId: session.uid,
-      senderName: clampString(session.name, 100) || 'Participant',
-      senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
+      senderId: actorUid,
+      senderName: exactName,
+      senderRole: exactRole,
       kind: 'system',
-      text: `${clampString(session.name, 80) || 'Participant'} joined the meeting room.`,
+      text: `${clampString(exactName, 80) || 'Participant'} joined the meeting room.`,
       createdAt: serverTimestamp()
     });
+
+    await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      `${meetingPath} [meeting:update, participant:${partAction} (${participantPath}), message:create (${messagePath})]`,
+      'joinMeetingRoom',
+      {
+        userStatus: rawUser.status || null,
+        userRole: rawUser.role || null,
+        inParticipantIds: rawParticipantIds.includes(actorUid),
+        wasInActiveIds: rawActiveIds.includes(actorUid),
+        existingStatus: existingRaw.status || null
+      }
+    );
   }
 }
 
 export async function leaveMeetingRoom(meetingId, session) {
-  const nowIso = new Date().toISOString();
-  let existing;
-  try {
-    const snap = await getDoc(doc(db, 'meetings', meetingId));
-    if (!snap.exists()) throw new Error('Meeting not found.');
-    existing = mapMeetingDoc(snap);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
   }
 
-  if (existing.status === 'Completed') {
+  const nowIso = new Date().toISOString();
+  const meetingPath = `meetings/${meetingId}`;
+  const messagesPath = `meetings/${meetingId}/messages`;
+  const participantPath = `meetings/${meetingId}/participants/${actorUid}`;
+  const userPath = `users/${actorUid}`;
+
+  let existingSnap;
+  try {
+    existingSnap = await fetchDocFresh(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'leaveMeetingRoom');
+  }
+  if (!existingSnap.exists()) {
+    throw new Error('Meeting not found.');
+  }
+
+  const existingRaw = existingSnap.data() || {};
+  const existing = mapMeetingDoc(existingSnap);
+
+  if (existing.status === 'Completed' || existingRaw.status === 'Completed') {
     return { autoCompleted: false, alreadyCompleted: true };
   }
 
-  const nextActive = (existing.activeParticipantIds || []).filter((uid) => uid !== session.uid);
-  const autoCompleted = nextActive.length === 0;
+  const rawParticipantIds = Array.isArray(existingRaw.participantIds) ? existingRaw.participantIds : [];
+  const rawActiveIds = Array.isArray(existingRaw.activeParticipantIds)
+    ? existingRaw.activeParticipantIds
+    : [];
 
+  if (!rawParticipantIds.includes(actorUid) || !rawActiveIds.includes(actorUid)) {
+    throw new Error('You are not currently an active participant inside this meeting room.');
+  }
+
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
+
+  let userSnap;
   try {
-    await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
-      meetingId,
-      senderId: session.uid,
-      senderName: clampString(session.name, 100) || 'Participant',
-      senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
-      kind: 'system',
-      text: autoCompleted
-        ? `${clampString(session.name, 80) || 'Participant'} left the room. All participants have left; meeting marked Completed.`
-        : `${clampString(session.name, 80) || 'Participant'} left the meeting room.`,
-      createdAt: serverTimestamp()
-    });
+    userSnap = await fetchUserDocFresh(actorUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, userPath, 'leaveMeetingRoom');
+  }
+  if (!userSnap.exists()) {
+    throw new Error(`Your user profile (${userPath}) was not found in Firestore.`);
+  }
+  const rawUser = userSnap.data() || {};
+  if (rawUser.status !== 'Active') {
+    throw new Error(
+      `Your account status is "${String(rawUser.status || 'missing')}" — Firestore rules require status == "Active".`
+    );
+  }
 
-    const partRef = doc(db, 'meetings', meetingId, 'participants', session.uid);
-    const partSnap = await getDoc(partRef);
-    if (partSnap.exists()) {
-      await updateDoc(partRef, {
-        inRoom: false,
-        leftAt: nowIso,
-        updatedAt: serverTimestamp()
-      });
-    }
+  const exactRole = rawUser.role === 'admin' ? 'admin' : 'employee';
+  const exactName =
+    typeof rawUser.name === 'string' && rawUser.name.length >= 1 && rawUser.name.length <= 100
+      ? rawUser.name
+      : clampString(session && session.name, 100) || 'Participant';
 
-    const stopRec = autoCompleted || existing.recordingStartedBy === session.uid;
+  const nextActive = rawActiveIds.filter((uid) => uid !== actorUid);
+  const autoCompleted = nextActive.length === 0;
+  const stopRec = autoCompleted || existingRaw.recordingStartedBy === actorUid;
+
+  // Required meeting document update FIRST, completely isolated from optional message/presence writes
+  try {
     await updateDoc(doc(db, 'meetings', meetingId), {
       activeParticipantIds: nextActive,
-      status: autoCompleted ? 'Completed' : existing.status,
-      endedAt: autoCompleted ? nowIso : existing.endedAt || '',
-      isRecording: stopRec ? false : existing.isRecording,
-      recordingStartedBy: stopRec ? '' : existing.recordingStartedBy || '',
-      recordingStartedByName: stopRec ? '' : existing.recordingStartedByName || '',
-      recordingConsentMessage: stopRec ? '' : existing.recordingConsentMessage || '',
+      status: autoCompleted ? 'Completed' : existingRaw.status,
+      endedAt: autoCompleted ? nowIso : (typeof existingRaw.endedAt === 'string' ? existingRaw.endedAt : ''),
+      isRecording: stopRec ? false : Boolean(existingRaw.isRecording),
+      recordingStartedBy: stopRec ? '' : (typeof existingRaw.recordingStartedBy === 'string' ? existingRaw.recordingStartedBy : ''),
+      recordingStartedByName: stopRec ? '' : (typeof existingRaw.recordingStartedByName === 'string' ? existingRaw.recordingStartedByName : ''),
+      recordingConsentMessage: stopRec ? '' : (typeof existingRaw.recordingConsentMessage === 'string' ? existingRaw.recordingConsentMessage : ''),
       updatedAt: serverTimestamp()
     });
-
-    return { autoCompleted, alreadyCompleted: false };
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+    handleFirestoreError(err, OperationType.UPDATE, meetingPath, 'leaveMeetingRoom', {
+      userStatus: rawUser.status || null,
+      userRole: rawUser.role || null,
+      inParticipantIds: rawParticipantIds.includes(actorUid),
+      inActiveParticipantIds: rawActiveIds.includes(actorUid),
+      existingStatus: existingRaw.status || null,
+      autoCompleted
+    });
   }
+
+  // Optional participant presence & system message cleanup (non-fatal)
+  if (!autoCompleted) {
+    try {
+      const partRef = doc(db, 'meetings', meetingId, 'participants', actorUid);
+      const partSnap = await fetchDocFresh(partRef);
+      if (partSnap.exists()) {
+        await updateDoc(partRef, {
+          inRoom: false,
+          leftAt: nowIso,
+          updatedAt: serverTimestamp()
+        });
+      }
+    } catch (presenceErr) {
+      console.warn(`[TaskFlow] Non-fatal: could not update participant presence at ${participantPath}:`, presenceErr);
+    }
+
+    try {
+      await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
+        meetingId,
+        senderId: actorUid,
+        senderName: exactName,
+        senderRole: exactRole,
+        kind: 'system',
+        text: `${clampString(exactName, 80) || 'Participant'} left the meeting room.`,
+        createdAt: serverTimestamp()
+      });
+    } catch (msgErr) {
+      console.warn(`[TaskFlow] Non-fatal: could not post leave-meeting message at ${messagesPath}:`, msgErr);
+    }
+  }
+
+  return { autoCompleted, alreadyCompleted: false };
 }
 
 export async function endMeetingRoom(meetingId, session) {
-  const nowIso = new Date().toISOString();
-  let existing;
-  try {
-    const snap = await getDoc(doc(db, 'meetings', meetingId));
-    if (!snap.exists()) throw new Error('Meeting not found.');
-    existing = mapMeetingDoc(snap);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
   }
 
-  if (existing.status === 'Completed') {
+  const nowIso = new Date().toISOString();
+  const meetingPath = `meetings/${meetingId}`;
+  const messagesPath = `meetings/${meetingId}/messages`;
+  const participantsPath = `meetings/${meetingId}/participants`;
+  const userPath = `users/${actorUid}`;
+
+  let existingSnap;
+  try {
+    existingSnap = await fetchDocFresh(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'endMeetingRoom');
+  }
+  if (!existingSnap.exists()) {
+    throw new Error('Meeting not found.');
+  }
+
+  const existingRaw = existingSnap.data() || {};
+  const existing = mapMeetingDoc(existingSnap);
+
+  if (existing.status === 'Completed' || existingRaw.status === 'Completed') {
     return { alreadyCompleted: true };
   }
 
+  let userSnap;
   try {
-    await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
-      meetingId,
-      senderId: session.uid,
-      senderName: clampString(session.name, 100) || 'Participant',
-      senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
-      kind: 'system',
-      text: `${clampString(session.name, 80) || 'Participant'} ended the meeting.`,
-      createdAt: serverTimestamp()
-    });
+    userSnap = await fetchUserDocFresh(actorUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, userPath, 'endMeetingRoom');
+  }
+  if (!userSnap.exists()) {
+    throw new Error(`Your user profile (${userPath}) was not found in Firestore.`);
+  }
+  const rawUser = userSnap.data() || {};
+  if (rawUser.status !== 'Active') {
+    throw new Error(
+      `Your account status is "${String(rawUser.status || 'missing')}" — Firestore rules require status == "Active".`
+    );
+  }
 
-    // Update current user's own presence doc (plus all others if Admin or creator)
-    try {
-      if (isAdminRole(session.role) || existing.createdBy === session.uid) {
-        const partsSnap = await getDocs(collection(db, 'meetings', meetingId, 'participants'));
-        const batch = writeBatch(db);
-        partsSnap.docs.forEach((d) => {
-          if (d.data().inRoom) {
-            batch.update(d.ref, {
-              inRoom: false,
-              leftAt: nowIso,
-              updatedAt: serverTimestamp()
-            });
-          }
-        });
-        await batch.commit();
-      } else {
-        const selfPartRef = doc(db, 'meetings', meetingId, 'participants', session.uid);
-        const selfSnap = await getDoc(selfPartRef);
-        if (selfSnap.exists() && selfSnap.data().inRoom) {
-          await updateDoc(selfPartRef, {
+  const isServerAdmin = rawUser.role === 'admin';
+  const rawParticipantIds = Array.isArray(existingRaw.participantIds) ? existingRaw.participantIds : [];
+  const rawActiveIds = Array.isArray(existingRaw.activeParticipantIds) ? existingRaw.activeParticipantIds : [];
+  const isCreator = existingRaw.createdBy === actorUid;
+  const isActiveInRoom = rawActiveIds.includes(actorUid);
+
+  if (!isServerAdmin && !isCreator && !isActiveInRoom) {
+    throw new Error('Only an active Administrator, meeting organizer, or active participant can end this meeting.');
+  }
+
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
+
+  const exactRole = isServerAdmin ? 'admin' : 'employee';
+  const exactName =
+    typeof rawUser.name === 'string' && rawUser.name.length >= 1 && rawUser.name.length <= 100
+      ? rawUser.name
+      : clampString(session && session.name, 100) || 'Participant';
+
+  // Required meeting completion update MUST run independently from optional messages and presence cleanup
+  const updatePayload = {
+    status: 'Completed',
+    activeParticipantIds: [],
+    endedAt: nowIso,
+    isRecording: false,
+    recordingStartedBy: '',
+    recordingStartedByName: '',
+    recordingConsentMessage: '',
+    updatedAt: serverTimestamp()
+  };
+
+  try {
+    await updateDoc(doc(db, 'meetings', meetingId), updatePayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, meetingPath, 'endMeetingRoom', {
+      userStatus: rawUser.status || null,
+      userRole: rawUser.role || null,
+      isCreator,
+      inParticipantIds: rawParticipantIds.includes(actorUid),
+      inActiveParticipantIds: isActiveInRoom,
+      existingStatus: existingRaw.status || null,
+      existingIsRecording: Boolean(existingRaw.isRecording),
+      affectedKeys: Object.keys(updatePayload)
+    });
+  }
+
+  // Optional participant presence cleanup (non-fatal; skipped if rules forbid post-completion presence writes)
+  try {
+    if (isServerAdmin || isCreator) {
+      const partsSnap = await getDocs(collection(db, 'meetings', meetingId, 'participants'));
+      const batch = writeBatch(db);
+      let hasPresenceUpdates = false;
+      partsSnap.docs.forEach((d) => {
+        if (d.data().inRoom) {
+          hasPresenceUpdates = true;
+          batch.update(d.ref, {
             inRoom: false,
             leftAt: nowIso,
             updatedAt: serverTimestamp()
           });
         }
+      });
+      if (hasPresenceUpdates) {
+        await batch.commit();
       }
-    } catch (_presenceErr) {
-      // Non-fatal if another user's presence could not be touched
+    } else if (isActiveInRoom) {
+      const selfPartRef = doc(db, 'meetings', meetingId, 'participants', actorUid);
+      const selfSnap = await fetchDocFresh(selfPartRef);
+      if (selfSnap.exists() && selfSnap.data().inRoom) {
+        await updateDoc(selfPartRef, {
+          inRoom: false,
+          leftAt: nowIso,
+          updatedAt: serverTimestamp()
+        });
+      }
     }
-
-    await updateDoc(doc(db, 'meetings', meetingId), {
-      status: 'Completed',
-      activeParticipantIds: [],
-      endedAt: nowIso,
-      isRecording: false,
-      recordingStartedBy: '',
-      recordingStartedByName: '',
-      recordingConsentMessage: '',
-      updatedAt: serverTimestamp()
-    });
-    return { alreadyCompleted: false };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+  } catch (presenceErr) {
+    console.warn(`[TaskFlow] Non-fatal: could not update participant presence at ${participantsPath}:`, presenceErr);
   }
+
+  // Optional end-meeting system message only when caller is an invited participant (non-fatal)
+  if (rawParticipantIds.includes(actorUid)) {
+    try {
+      await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
+        meetingId,
+        senderId: actorUid,
+        senderName: exactName,
+        senderRole: exactRole,
+        kind: 'system',
+        text: `${clampString(exactName, 80) || 'Participant'} ended the meeting.`,
+        createdAt: serverTimestamp()
+      });
+    } catch (msgErr) {
+      console.warn(`[TaskFlow] Non-fatal: could not post end-meeting message at ${messagesPath}:`, msgErr);
+    }
+  }
+
+  return { alreadyCompleted: false };
 }
 
 export async function sendMeetingMessage(meetingId, text, session) {
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
+  }
   const cleanText = clampString(text, 2000);
   if (!cleanText) {
     throw new Error('Please enter a message before sending.');
@@ -1859,45 +2231,174 @@ export async function sendMeetingMessage(meetingId, text, session) {
   try {
     await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
       meetingId,
-      senderId: session.uid,
-      senderName: clampString(session.name, 100) || 'Participant',
-      senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
+      senderId: actorUid,
+      senderName: clampString(session && session.name, 100) || 'Participant',
+      senderRole: isAdminRole(session && session.role) ? 'admin' : 'employee',
       kind: 'chat',
       text: cleanText,
       createdAt: serverTimestamp()
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingId}/messages`);
+    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingId}/messages`, 'sendMeetingMessage');
   }
 }
 
 export async function startMeetingRecording(meetingId, session) {
-  const speakerName = clampString(session.name, 100) || 'Participant';
-  const consentMessage = `${speakerName} started audio recording & transcription (all participants informed).`;
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    throw new Error('Authentication required. Please sign in again.');
+  }
+
+  const meetingPath = `meetings/${meetingId}`;
+  const messagesPath = `meetings/${meetingId}/messages`;
+  const userPath = `users/${actorUid}`;
+
+  let existingSnap;
   try {
-    await updateDoc(doc(db, 'meetings', meetingId), {
-      isRecording: true,
-      recordingStartedBy: session.uid,
-      recordingStartedByName: speakerName,
-      recordingConsentMessage: consentMessage,
-      updatedAt: serverTimestamp()
+    existingSnap = await fetchDocFresh(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'startMeetingRecording');
+  }
+  if (!existingSnap.exists()) {
+    throw new Error('Meeting not found.');
+  }
+
+  const existingRaw = existingSnap.data() || {};
+  if (existingRaw.status === 'Completed') {
+    throw new Error('Cannot start recording on a completed meeting.');
+  }
+
+  const rawParticipantIds = Array.isArray(existingRaw.participantIds) ? existingRaw.participantIds : [];
+  const rawActiveIds = Array.isArray(existingRaw.activeParticipantIds) ? existingRaw.activeParticipantIds : [];
+  if (!rawParticipantIds.includes(actorUid)) {
+    throw new Error('You must be listed as an invited participant (participantIds) to record this meeting.');
+  }
+  if (!rawActiveIds.includes(actorUid)) {
+    throw new Error('You must join the meeting room (activeParticipantIds) before starting recording.');
+  }
+  if (existingRaw.isRecording === true) {
+    return;
+  }
+
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
+
+  let userSnap;
+  try {
+    userSnap = await fetchUserDocFresh(actorUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, userPath, 'startMeetingRecording');
+  }
+  if (!userSnap.exists()) {
+    throw new Error(`Your user profile (${userPath}) was not found in Firestore.`);
+  }
+
+  const rawUser = userSnap.data() || {};
+  if (rawUser.status !== 'Active') {
+    throw new Error(
+      `Your account status is "${String(rawUser.status || 'missing')}" — Firestore rules require status == "Active".`
+    );
+  }
+  if (rawUser.role !== 'admin' && rawUser.role !== 'employee') {
+    throw new Error(`Your user role "${String(rawUser.role || 'missing')}" is invalid.`);
+  }
+
+  // Must match userDoc().name verbatim when present so rule anti-impersonation check passes
+  const speakerName =
+    typeof rawUser.name === 'string' && rawUser.name.length >= 1 && rawUser.name.length <= 100
+      ? rawUser.name
+      : clampString(session && session.name, 100) || 'Participant';
+  const speakerRole = rawUser.role === 'admin' ? 'admin' : 'employee';
+  const consentMessage = `${speakerName} started audio recording & transcription (all participants informed).`.slice(0, 300);
+
+  const updatePayload = {
+    isRecording: true,
+    recordingStartedBy: actorUid,
+    recordingStartedByName: speakerName,
+    recordingConsentMessage: consentMessage,
+    updatedAt: serverTimestamp()
+  };
+
+  try {
+    await updateDoc(doc(db, 'meetings', meetingId), updatePayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, meetingPath, 'startMeetingRecording', {
+      userStatus: rawUser.status || null,
+      userRole: rawUser.role || null,
+      userHasName: typeof rawUser.name === 'string' && rawUser.name.length > 0,
+      inParticipantIds: rawParticipantIds.includes(actorUid),
+      inActiveParticipantIds: rawActiveIds.includes(actorUid),
+      existingStatus: existingRaw.status || null,
+      existingIsRecording: existingRaw.isRecording,
+      affectedKeys: Object.keys(updatePayload)
     });
+  }
+
+  try {
     await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
       meetingId,
-      senderId: session.uid,
+      senderId: actorUid,
       senderName: speakerName,
-      senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
+      senderRole: speakerRole,
       kind: 'system',
       text: consentMessage,
       createdAt: serverTimestamp()
     });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+  } catch (msgErr) {
+    console.warn(`[TaskFlow] Non-fatal: could not post recording-start message at ${messagesPath}:`, msgErr);
   }
 }
 
 export async function stopMeetingRecording(meetingId, session) {
-  const speakerName = clampString(session.name, 100) || 'Participant';
+  const actorUid = (auth.currentUser && auth.currentUser.uid) || (session && session.uid) || '';
+  if (!actorUid) {
+    return;
+  }
+
+  const meetingPath = `meetings/${meetingId}`;
+  const messagesPath = `meetings/${meetingId}/messages`;
+
+  let existingSnap;
+  try {
+    existingSnap = await fetchDocFresh(doc(db, 'meetings', meetingId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, meetingPath, 'stopMeetingRecording');
+  }
+  if (!existingSnap.exists()) {
+    return;
+  }
+
+  const existingRaw = existingSnap.data() || {};
+  if (existingRaw.status === 'Completed' || existingRaw.isRecording !== true) {
+    return;
+  }
+
+  let userSnap;
+  try {
+    userSnap = await fetchUserDocFresh(actorUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${actorUid}`, 'stopMeetingRecording');
+  }
+  if (!userSnap.exists()) {
+    return;
+  }
+  const rawUser = userSnap.data() || {};
+  if (rawUser.status !== 'Active') {
+    return;
+  }
+
+  const rawParticipantIds = Array.isArray(existingRaw.participantIds) ? existingRaw.participantIds : [];
+  const rawActiveIds = Array.isArray(existingRaw.activeParticipantIds) ? existingRaw.activeParticipantIds : [];
+  const isAuthorizedStopper =
+    rawUser.role === 'admin' ||
+    existingRaw.createdBy === actorUid ||
+    existingRaw.recordingStartedBy === actorUid;
+
+  if (!rawParticipantIds.includes(actorUid) || !rawActiveIds.includes(actorUid) || !isAuthorizedStopper) {
+    return;
+  }
+
+  inspectMeetingDocCompatibility(existingRaw, meetingId);
+
   try {
     await updateDoc(doc(db, 'meetings', meetingId), {
       isRecording: false,
@@ -1906,20 +2407,34 @@ export async function stopMeetingRecording(meetingId, session) {
       recordingConsentMessage: '',
       updatedAt: serverTimestamp()
     });
-    const snap = await getDoc(doc(db, 'meetings', meetingId));
-    if (snap.exists() && snap.data().status !== 'Completed') {
-      await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
-        meetingId,
-        senderId: session.uid,
-        senderName: speakerName,
-        senderRole: isAdminRole(session.role) ? 'admin' : 'employee',
-        kind: 'system',
-        text: `${speakerName} stopped audio recording.`,
-        createdAt: serverTimestamp()
-      });
-    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
+    handleFirestoreError(err, OperationType.UPDATE, meetingPath, 'stopMeetingRecording', {
+      userStatus: rawUser.status || null,
+      userRole: rawUser.role || null,
+      inParticipantIds: rawParticipantIds.includes(actorUid),
+      inActiveParticipantIds: rawActiveIds.includes(actorUid),
+      existingStatus: existingRaw.status || null,
+      existingIsRecording: existingRaw.isRecording
+    });
+  }
+
+  const speakerName =
+    typeof rawUser.name === 'string' && rawUser.name.length >= 1 && rawUser.name.length <= 100
+      ? rawUser.name
+      : clampString(session && session.name, 100) || 'Participant';
+  const speakerRole = rawUser.role === 'admin' ? 'admin' : 'employee';
+  try {
+    await addDoc(collection(db, 'meetings', meetingId, 'messages'), {
+      meetingId,
+      senderId: actorUid,
+      senderName: speakerName,
+      senderRole: speakerRole,
+      kind: 'system',
+      text: `${speakerName} stopped audio recording.`,
+      createdAt: serverTimestamp()
+    });
+  } catch (msgErr) {
+    console.warn(`[TaskFlow] Non-fatal: could not post recording-stop message at ${messagesPath}:`, msgErr);
   }
 }
 
@@ -1938,7 +2453,7 @@ function blobToBase64(blob) {
 
 export async function transcribeAndSaveSegment(meetingId, audioBlob, durationSec, session) {
   if (!audioBlob || audioBlob.size === 0) {
-    return { saved: false, emptySpeech: true };
+    return { saved: false, sessionOnly: true, emptySpeech: true };
   }
 
   const audioBase64 = await blobToBase64(audioBlob);
@@ -1951,8 +2466,10 @@ export async function transcribeAndSaveSegment(meetingId, audioBlob, durationSec
       Authorization: `Bearer ${idToken}`
     },
     body: JSON.stringify({
+      meetingId,
       audioBase64,
-      mimeType: audioBlob.type || 'audio/webm'
+      mimeType: audioBlob.type || 'audio/webm',
+      durationSec: Math.max(0, Math.min(7200, Math.round(Number(durationSec) || 0)))
     })
   });
 
@@ -1962,150 +2479,103 @@ export async function transcribeAndSaveSegment(meetingId, audioBlob, durationSec
   }
 
   const text = clampString(data.text, 10000);
-  if (!text) {
-    return { saved: false, emptySpeech: true };
+  if (data.emptySpeech || !text) {
+    return { saved: false, sessionOnly: true, emptySpeech: true };
   }
 
-  try {
-    await addDoc(collection(db, 'meetings', meetingId, 'transcripts'), {
-      meetingId,
-      speakerId: session.uid,
-      speakerName: clampString(session.name, 100) || 'Participant',
-      text,
-      recordedAt: new Date().toISOString(),
-      durationSec: Math.max(0, Math.min(7200, Math.round(Number(durationSec) || 0))),
-      source: 'gemini-3.5-transcribe',
-      createdAt: serverTimestamp()
-    });
-    return { saved: true, text };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `meetings/${meetingId}/transcripts`);
-  }
+  const segment = {
+    id: `seg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    meetingId,
+    speakerId: (session && session.uid) || '',
+    speakerName: clampString(session && session.name, 100) || 'Participant',
+    text,
+    recordedAt: data.recordedAt || new Date().toISOString(),
+    durationSec: Number(data.durationSec || durationSec || 0),
+    source: data.source || 'gemini-3.5-transcribe',
+    sessionOnly: true
+  };
+
+  return {
+    saved: true,
+    sessionOnly: true,
+    emptySpeech: false,
+    id: segment.id,
+    segment,
+    text
+  };
 }
 
-export async function generateAndSaveMeetingMom(meetingId, session) {
-  let meeting;
-  try {
-    const mSnap = await getDoc(doc(db, 'meetings', meetingId));
-    if (!mSnap.exists()) throw new Error('Meeting not found.');
-    meeting = mapMeetingDoc(mSnap);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+export async function generateAndSaveMeetingMom(meetingOrId, session, sessionTranscripts = []) {
+  let meeting = null;
+  if (meetingOrId && typeof meetingOrId === 'object') {
+    meeting = meetingOrId;
+  } else {
+    const meetingId = clampString(meetingOrId, 128);
+    try {
+      const mSnap = await getDoc(doc(db, 'meetings', meetingId));
+      if (!mSnap.exists()) throw new Error('Meeting not found.');
+      meeting = mapMeetingDoc(mSnap);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`, 'generateAndSaveMeetingMom');
+    }
   }
 
-  if (meeting.status !== 'Completed') {
-    throw new Error('Meeting must be completed before generating Minutes of Meeting (MoM).');
+  const validSegments = (Array.isArray(sessionTranscripts) ? sessionTranscripts : [])
+    .map((seg) => ({
+      speakerName: clampString(seg && seg.speakerName, 100) || clampString(session && session.name, 100) || 'Participant',
+      text: clampString(seg && seg.text, 10000),
+      recordedAt: clampString(seg && seg.recordedAt, 40)
+    }))
+    .filter((seg) => seg.text.length > 0);
+
+  if (validSegments.length === 0) {
+    return {
+      ok: false,
+      reason: 'unavailable',
+      message:
+        'Minutes of Meeting (MoM) cannot be generated because no spoken transcript was captured in this browser session.'
+    };
   }
 
-  await updateDoc(doc(db, 'meetings', meetingId), {
-    momStatus: 'generating',
-    momError: '',
-    updatedAt: serverTimestamp()
+  const idToken = await getIdToken();
+  const resp = await fetch('/api/meetings/generate-mom', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`
+    },
+    body: JSON.stringify({
+      meetingId: meeting.id,
+      title: meeting.title || 'Untitled Meeting',
+      agenda: meeting.agenda || '',
+      meetingDate: meeting.meetingDate || '',
+      startTime: meeting.startTime || '',
+      meetingType: meeting.meetingType === 'In-person' ? 'In-person' : 'Online',
+      participants: Array.isArray(meeting.participantNames) ? meeting.participantNames : [],
+      transcriptSegments: validSegments
+    })
   });
 
-  try {
-    const transcriptSnap = await getDocs(
-      query(collection(db, 'meetings', meetingId, 'transcripts'), orderBy('createdAt', 'asc'))
-    );
-    const segments = transcriptSnap.docs
-      .map(mapMeetingTranscriptDoc)
-      .filter((s) => s.text && s.text.trim().length > 0);
-
-    if (segments.length === 0) {
-      const unavailableMsg =
-        'Minutes of Meeting (MoM) cannot be generated because no meeting transcript is available.';
-      await updateDoc(doc(db, 'meetings', meetingId), {
-        momStatus: 'unavailable',
-        momError: unavailableMsg,
-        updatedAt: serverTimestamp()
-      });
-      return { ok: false, reason: 'unavailable', message: unavailableMsg };
-    }
-
-    const idToken = await getIdToken();
-    const resp = await fetch('/api/meetings/generate-mom', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`
-      },
-      body: JSON.stringify({
-        title: meeting.title,
-        agenda: meeting.agenda,
-        meetingDate: meeting.meetingDate,
-        startTime: meeting.startTime,
-        meetingType: meeting.meetingType,
-        participants: meeting.participantNames,
-        transcriptSegments: segments.map((s) => ({
-          speakerName: s.speakerName,
-          text: s.text,
-          recordedAt: s.recordedAt
-        }))
-      })
-    });
-
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.mom) {
-      throw new Error(data.error || 'Could not generate Minutes of Meeting.');
-    }
-
-    const mom = data.mom;
-    await setDoc(doc(db, 'meetings', meetingId, 'mom', 'latest'), {
-      meetingId,
-      meetingTitle: clampString(mom.meetingTitle || meeting.title, 160),
-      meetingDateTime: clampString(mom.meetingDateTime, 120) || `${meeting.meetingDate} ${meeting.startTime}`,
-      participants:
-        Array.isArray(mom.participants) && mom.participants.length > 0
-          ? mom.participants.slice(0, 50)
-          : meeting.participantNames.length > 0
-            ? meeting.participantNames
-            : ['Not listed'],
-      agenda: clampString(mom.agenda || meeting.agenda, 2000) || 'Not discussed',
-      keyDiscussionPoints:
-        Array.isArray(mom.keyDiscussionPoints) && mom.keyDiscussionPoints.length > 0
-          ? mom.keyDiscussionPoints.slice(0, 50)
-          : ['Not discussed'],
-      importantDecisions:
-        Array.isArray(mom.importantDecisions) && mom.importantDecisions.length > 0
-          ? mom.importantDecisions.slice(0, 50)
-          : ['Not discussed'],
-      suggestions:
-        Array.isArray(mom.suggestions) && mom.suggestions.length > 0
-          ? mom.suggestions.slice(0, 50)
-          : ['Not discussed'],
-      actionItems: Array.isArray(mom.actionItems) ? mom.actionItems.slice(0, 50) : [],
-      deadlines:
-        Array.isArray(mom.deadlines) && mom.deadlines.length > 0
-          ? mom.deadlines.slice(0, 50)
-          : ['Not discussed'],
-      nextMeetingDate: clampString(mom.nextMeetingDate, 200) || 'Not discussed',
-      meetingSummary: clampString(mom.meetingSummary, 4000) || 'Generated from recorded transcript.',
-      transcriptWordCount: Number(mom.transcriptWordCount || 0),
-      generatedByUid: session.uid,
-      generatedByName: clampString(session.name, 100) || 'Participant',
-      generatedAt: serverTimestamp()
-    });
-
-    await updateDoc(doc(db, 'meetings', meetingId), {
-      momStatus: 'generated',
-      momError: '',
-      updatedAt: serverTimestamp()
-    });
-
-    return { ok: true };
-  } catch (err) {
-    const errMsg = clampString(err && err.message ? err.message : 'Could not generate MoM.', 500);
-    try {
-      await updateDoc(doc(db, 'meetings', meetingId), {
-        momStatus: 'error',
-        momError: errMsg,
-        updatedAt: serverTimestamp()
-      });
-    } catch (_ignore) {
-      // ignore status rollback error
-    }
-    throw err;
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || 'Could not generate Minutes of Meeting.');
   }
+
+  if (data.reason === 'unavailable') {
+    return {
+      ok: false,
+      reason: 'unavailable',
+      message:
+        data.message ||
+        'Minutes of Meeting (MoM) cannot be generated because no spoken transcript was captured in this browser session.'
+    };
+  }
+
+  return {
+    ok: true,
+    sessionOnly: true,
+    mom: data.mom || null
+  };
 }
 
 export async function deleteMeeting(meetingId) {
@@ -2129,7 +2599,7 @@ export async function deleteMeeting(meetingId) {
       await batch.commit();
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `meetings/${meetingId}`);
+    handleFirestoreError(err, OperationType.DELETE, `meetings/${meetingId}`, 'deleteMeeting');
   }
 }
 

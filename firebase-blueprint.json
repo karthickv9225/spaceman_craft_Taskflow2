@@ -51,9 +51,8 @@
         },
         "role": {
           "type": "string",
-          "description": "Workspace role label (e.g. admin, employee, Manager, Team Lead, Engineer).",
-          "minLength": 1,
-          "maxLength": 80
+          "description": "Workspace role restricted to admin or employee.",
+          "enum": ["admin", "employee"]
         },
         "department": {
           "type": "string",
@@ -401,9 +400,8 @@
         },
         "role": {
           "type": "string",
-          "description": "Workspace role label.",
-          "minLength": 1,
-          "maxLength": 80
+          "description": "Workspace role restricted to admin or employee.",
+          "enum": ["admin", "employee"]
         },
         "designation": {
           "type": "string",
@@ -598,9 +596,8 @@
         },
         "role": {
           "type": "string",
-          "description": "Participant role label.",
-          "minLength": 1,
-          "maxLength": 80
+          "description": "Participant role restricted to admin or employee.",
+          "enum": ["admin", "employee"]
         },
         "designation": {
           "type": "string",

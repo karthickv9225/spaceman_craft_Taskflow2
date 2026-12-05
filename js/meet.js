@@ -5,10 +5,10 @@
 import { jsPDF } from 'jspdf';
 import { UI } from './common.js';
 import { API } from './api.js';
-import { db, doc, getDoc } from './firebase.js';
 
 let activeMeetContainer = null;
 let activeSession = null;
+let lastSessionUid = null;
 
 let activeTab = 'upcoming'; // 'upcoming' | 'ongoing' | 'completed' | 'history'
 let selectedMeetingId = null; // null = list view, string = room/details view
@@ -22,7 +22,76 @@ let directoryUnsub = null;
 let meetingsUnsub = null;
 let roomUnsub = null;
 
-const autoMomAttemptedIds = new Set();
+// Session-only storage (browser memory only; NOT saved in Cloud Firestore)
+const sessionTranscriptsByMeeting = new Map();
+const sessionMomByMeeting = new Map();
+const sessionMomGeneratingIds = new Set();
+const sessionMomErrorByMeeting = new Map();
+
+function getSessionTranscripts(meetingId) {
+  return sessionTranscriptsByMeeting.get(meetingId) || [];
+}
+
+function appendSessionTranscript(meetingId, segment) {
+  if (!meetingId || !segment || !segment.text) return;
+  const current = sessionTranscriptsByMeeting.get(meetingId) || [];
+  sessionTranscriptsByMeeting.set(meetingId, [...current, segment]);
+}
+
+function getCombinedTranscripts(meetingId, firestoreTranscripts) {
+  const local = getSessionTranscripts(meetingId);
+  const remote = Array.isArray(firestoreTranscripts) ? firestoreTranscripts : [];
+  const merged = [...remote, ...local];
+  return merged.sort((a, b) => {
+    const tA = a.recordedAt ? new Date(a.recordedAt).getTime() : 0;
+    const tB = b.recordedAt ? new Date(b.recordedAt).getTime() : 0;
+    return tA - tB;
+  });
+}
+
+function getEffectiveMom(meetingId, firestoreMom) {
+  return sessionMomByMeeting.get(meetingId) || firestoreMom || null;
+}
+
+async function generateSessionMomForMeeting(meeting) {
+  if (!meeting || !meeting.id) {
+    return { ok: false, reason: 'unavailable', message: 'Meeting details are unavailable.' };
+  }
+  const meetingId = meeting.id;
+  const firestoreTranscripts =
+    roomState && roomState.meeting && roomState.meeting.id === meetingId ? roomState.transcripts : [];
+  const segments = getCombinedTranscripts(meetingId, firestoreTranscripts);
+
+  if (segments.length === 0) {
+    const msg =
+      'Minutes of Meeting (MoM) cannot be generated because no speech transcript was captured in this browser session.';
+    sessionMomErrorByMeeting.delete(meetingId);
+    renderCurrentMeetScreen();
+    return { ok: false, reason: 'unavailable', message: msg };
+  }
+
+  sessionMomGeneratingIds.add(meetingId);
+  sessionMomErrorByMeeting.delete(meetingId);
+  renderCurrentMeetScreen();
+
+  try {
+    const res = await API.generateAndSaveMeetingMom(meeting, activeSession, segments);
+    if (res && res.ok && res.mom) {
+      sessionMomByMeeting.set(meetingId, res.mom);
+      sessionMomErrorByMeeting.delete(meetingId);
+    } else if (res && res.reason === 'unavailable') {
+      sessionMomErrorByMeeting.set(meetingId, res.message || 'No session transcript captured.');
+    }
+    return res;
+  } catch (err) {
+    const errMsg = (err && err.message) || 'Could not generate Minutes of Meeting.';
+    sessionMomErrorByMeeting.set(meetingId, errMsg);
+    throw err;
+  } finally {
+    sessionMomGeneratingIds.delete(meetingId);
+    renderCurrentMeetScreen();
+  }
+}
 
 /* ---------------- Local Audio Recording & Transcription State ---------------- */
 const audioRec = {
@@ -144,6 +213,42 @@ function updateAudioTimerDom() {
   }
 }
 
+function formatErrorWithDiag(err, fallback) {
+  const cleanMsg = UI.formatActionErrorMessage(err, fallback);
+  let diag = '';
+  if (err && typeof err.message === 'string' && err.message.trim().charAt(0) === '{') {
+    try {
+      const parsed = JSON.parse(err.message);
+      const parts = [];
+      if (parsed.functionName) parts.push(`Fn: ${parsed.functionName}`);
+      if (parsed.operationType) parts.push(`Op: ${parsed.operationType}`);
+      if (parsed.path) parts.push(`Path: ${parsed.path}`);
+      if (parts.length > 0) diag = ` (${parts.join(', ')})`;
+    } catch (_e) {
+      // ignore
+    }
+  }
+  return `${cleanMsg}${diag}`;
+}
+
+function formatErrorWithDiag(err, fallback) {
+  const cleanMsg = UI.formatActionErrorMessage(err, fallback);
+  let diag = '';
+  if (err && typeof err.message === 'string' && err.message.trim().charAt(0) === '{') {
+    try {
+      const parsed = JSON.parse(err.message);
+      const parts = [];
+      if (parsed.functionName) parts.push(`Fn: ${parsed.functionName}`);
+      if (parsed.operationType) parts.push(`Op: ${parsed.operationType}`);
+      if (parsed.path) parts.push(`Path: ${parsed.path}`);
+      if (parts.length > 0) diag = ` (${parts.join(', ')})`;
+    } catch (_e) {
+      // ignore
+    }
+  }
+  return `${cleanMsg}${diag}`;
+}
+
 async function beginConsentApprovedRecording(meeting) {
   if (audioRec.status !== 'idle') return;
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
@@ -236,7 +341,7 @@ async function beginConsentApprovedRecording(meeting) {
     cleanupAudioRecorderResources();
     audioRec.status = 'idle';
     audioRec.meetingId = null;
-    UI.showToast(err.message || 'Could not notify participants of recording start.', 'error');
+    UI.showToast(formatErrorWithDiag(err, 'Could not start recording.'), 'error');
     return;
   }
 
@@ -247,7 +352,8 @@ async function beginConsentApprovedRecording(meeting) {
   UI.showToast('Recording started. Participants have been notified.', 'info');
 }
 
-function stopAndTranscribeCurrentRecording() {
+function stopAndTranscribeCurrentRecording(options = {}) {
+  const skipFirestoreStop = Boolean(options && options.skipFirestoreStop);
   return new Promise((resolve) => {
     if (audioRec.status !== 'recording' || !audioRec.mediaRecorder) {
       resolve({ saved: false });
@@ -269,17 +375,23 @@ function stopAndTranscribeCurrentRecording() {
       cleanupAudioRecorderResources();
 
       let result = { saved: false };
-      try {
-        await API.stopMeetingRecording(targetMeetingId, activeSession);
-      } catch (_err) {
-        // Non-fatal
+      if (!skipFirestoreStop) {
+        try {
+          await API.stopMeetingRecording(targetMeetingId, activeSession);
+        } catch (_err) {
+          // Non-fatal
+        }
       }
 
       if (blob.size > 0) {
         try {
           result = await API.transcribeAndSaveSegment(targetMeetingId, blob, durationSec, activeSession);
-          if (result.saved) {
-            UI.showToast('Conversation transcribed and saved to meeting transcript.', 'success');
+          if (result.saved && result.segment) {
+            appendSessionTranscript(targetMeetingId, result.segment);
+            UI.showToast(
+              'Speech transcribed for this browser session (not saved in Firestore).',
+              'success'
+            );
           } else if (result.emptySpeech) {
             UI.showToast('Recording stopped. No clear spoken words were detected.', 'info');
           }
@@ -312,10 +424,10 @@ function openRecordingConsentModal(meeting) {
     size: 'sm',
     bodyHtml:
       '<div class="form-info-box">' +
-        '<strong>Participant Consent Notice:</strong> Starting recording will immediately display a live recording notice and post a system announcement in the meeting room so all participants are informed.' +
+        '<strong>Participant Consent &amp; Session-Only Storage:</strong> Starting recording will immediately display a live recording notice and post a system announcement in the meeting room so all participants are informed. Transcribed speech and MoM are kept in your browser session only for PDF download and are <strong>not permanently saved in Cloud Firestore</strong>.' +
       '</div>' +
       '<p style="font-size:0.875rem; color:var(--text-secondary); margin-bottom:14px;">' +
-        'Spoken audio will be transcribed verbatim via Speech-to-Text when you click <strong>Stop Recording</strong> (or leave/end the meeting) and used strictly to generate the Minutes of Meeting (MoM).' +
+        'Spoken audio will be transcribed verbatim via Speech-to-Text when you click <strong>Stop Recording</strong> (or leave/end the meeting) and used to generate your downloadable Minutes of Meeting (MoM) PDF.' +
       '</p>' +
       '<label class="meet-mic-toggle">' +
         '<input type="checkbox" id="consent-tab-audio-check"' + (audioRec.includeTabAudio ? ' checked' : '') + '>' +
@@ -423,6 +535,12 @@ function exportMomToPdf(meeting, mom) {
     y
   );
   y += 12;
+  if (mom.sessionOnly !== false) {
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text('Local session export (transcripts and MoM are not permanently stored in Cloud Firestore)', margin, y);
+    y += 12;
+  }
   pdf.setDrawColor(226, 232, 240);
   pdf.line(margin, y, pageWidth - margin, y);
   y += 16;
@@ -472,21 +590,19 @@ function exportMomToPdf(meeting, mom) {
   UI.showToast('MoM PDF downloaded.', 'success');
 }
 
-async function downloadMeetingPdfById(meeting) {
-  try {
-    const momSnap = await getDoc(doc(db, 'meetings', meeting.id, 'mom', 'latest'));
-    if (!momSnap.exists()) {
-      UI.showToast('No generated MoM is available for this meeting yet.', 'info');
-      return;
-    }
-    const d = momSnap.data();
-    exportMomToPdf(meeting, {
-      ...d,
-      meetingId: meeting.id
-    });
-  } catch (err) {
-    UI.showToast((err && err.message) || 'Could not download MoM PDF.', 'error');
+function downloadMeetingPdfById(meeting) {
+  const sessionMom = sessionMomByMeeting.get(meeting.id);
+  if (!sessionMom) {
+    UI.showToast(
+      'No MoM exists in this browser session yet. Transcripts and MoM are session-only and not saved in Firestore.',
+      'info'
+    );
+    return;
   }
+  exportMomToPdf(meeting, {
+    ...sessionMom,
+    meetingId: meeting.id
+  });
 }
 
 /* ---------------- Create / Edit Meeting Modal ---------------- */
@@ -512,7 +628,7 @@ function openMeetingFormModal(existingMeeting) {
       uid: activeSession.uid,
       name: activeSession.name,
       role: activeSession.role,
-      designation: activeSession.designation || UI.formatRoleLabel(activeSession.role)
+      designation: activeSession.designation || ''
     });
   }
 
@@ -732,14 +848,19 @@ function renderMeetingListCard(mtg, isHistoryTab) {
       ? '<span class="badge priority-badge priority-medium">In-person</span>'
       : '<span class="badge priority-badge priority-low">Online</span>';
 
+  const hasSessionMom = sessionMomByMeeting.has(mtg.id);
+  const sessionSegCount = getSessionTranscripts(mtg.id).length;
+
   let actionsHtml = '';
   if (mtg.status === 'Completed') {
     actionsHtml =
-      `<button type="button" class="btn btn-primary btn-sm mtg-enter-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}">View MoM</button>` +
-      (mtg.momStatus === 'generated'
+      `<button type="button" class="btn btn-primary btn-sm mtg-enter-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}">${hasSessionMom ? 'View Session MoM' : 'View Details'}</button>` +
+      (hasSessionMom
         ? `<button type="button" class="btn btn-secondary btn-sm mtg-pdf-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}">Download PDF</button>`
         : '') +
-      `<button type="button" class="btn btn-secondary btn-sm mtg-regen-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}">Regenerate MoM</button>` +
+      (sessionSegCount > 0
+        ? `<button type="button" class="btn btn-secondary btn-sm mtg-regen-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}">${hasSessionMom ? 'Regenerate MoM' : 'Generate Session MoM'}</button>`
+        : '') +
       (isCreatorOrAdmin
         ? `<button type="button" class="btn-icon-square is-danger mtg-delete-btn" data-mtg-id="${UI.escapeHtml(mtg.id)}" title="Delete meeting" aria-label="Delete meeting">` +
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>' +
@@ -758,20 +879,18 @@ function renderMeetingListCard(mtg, isHistoryTab) {
   }
 
   let momNote = '';
-  if (mtg.status === 'Completed') {
-    if (mtg.momStatus === 'generated') {
-      momNote = '<span class="badge status-completed">MoM Ready</span>';
-    } else if (mtg.momStatus === 'generating') {
-      momNote = '<span class="badge status-in-progress">Generating MoM...</span>';
-    } else if (mtg.momStatus === 'unavailable') {
-      momNote = '<span class="badge status-to-do">No Transcript Captured</span>';
-    } else if (mtg.momStatus === 'error') {
-      momNote = '<span class="badge status-blocked">MoM Error</span>';
-    }
+  if (sessionMomGeneratingIds.has(mtg.id)) {
+    momNote = '<span class="badge status-in-progress">Generating Session MoM...</span>';
+  } else if (hasSessionMom) {
+    momNote = '<span class="badge status-completed">Session MoM Ready (Local)</span>';
+  } else if (sessionSegCount > 0) {
+    momNote = `<span class="badge status-in-progress">${sessionSegCount} Session Transcript${sessionSegCount === 1 ? '' : 's'}</span>`;
+  } else if (mtg.status === 'Completed') {
+    momNote = '<span class="badge status-to-do">Session-Only MoM</span>';
   }
 
   return (
-    `<article class="meet-card${isHistoryTab ? ' is-history' : ''}">` +
+    `<article class="meet-card is-clickable${isHistoryTab ? ' is-history' : ''}" data-mtg-id="${UI.escapeHtml(mtg.id)}">` +
       '<div class="meet-card-main">' +
         '<div class="meet-card-title-row">' +
           `<span class="meet-card-title">${UI.escapeHtml(mtg.title)}</span>` +
@@ -813,7 +932,7 @@ function renderMeetingsOverview(container) {
   } else if (activeTab === 'completed') {
     listToShow = completed;
     emptyTitle = 'No completed meetings yet';
-    emptyDesc = 'Completed meetings and their generated Minutes of Meeting (MoM) will appear here.';
+    emptyDesc = 'Completed meetings appear here. Transcripts and MoM are session-only and can be downloaded as PDF during the active session.';
   } else if (activeTab === 'history') {
     const q = historySearch.trim().toLowerCase();
     listToShow = completed.filter((m) => {
@@ -827,7 +946,7 @@ function renderMeetingsOverview(container) {
     emptyTitle = q ? 'No matching meetings in history' : 'Meeting History is empty';
     emptyDesc = q
       ? 'Try a different meeting title, ID, or participant name.'
-      : 'Completed meetings, saved transcripts, and downloadable MoM PDFs will appear here.';
+      : 'Completed meetings appear here. Download MoM PDFs locally before ending your browser session.';
   }
 
   const listHtml =
@@ -847,7 +966,7 @@ function renderMeetingsOverview(container) {
     '<div class="page-header">' +
       '<div>' +
         '<h1 class="page-title">Meet</h1>' +
-        '<p class="page-subtitle">Schedule meetings, collaborate in rooms, capture transcripts, and generate Minutes of Meeting (MoM).</p>' +
+        '<p class="page-subtitle">Schedule meetings, collaborate in rooms, capture session-only transcripts, and download MoM PDFs locally (transcripts and MoM are not permanently saved in Firestore).</p>' +
       '</div>' +
       '<div class="page-actions">' +
         '<button type="button" id="meet-create-btn" class="btn btn-primary">+ Create Meeting</button>' +
@@ -906,9 +1025,21 @@ function renderMeetingsOverview(container) {
     });
   }
 
+  const cards = container.querySelectorAll('.meet-card[data-mtg-id]');
+  for (let cIdx = 0; cIdx < cards.length; cIdx++) {
+    cards[cIdx].addEventListener('click', function (e) {
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.meet-card-actions')) {
+        return;
+      }
+      const id = e.currentTarget.getAttribute('data-mtg-id');
+      if (id) openMeetingRoomView(id);
+    });
+  }
+
   const enterBtns = container.querySelectorAll('.mtg-enter-btn');
   for (let eIdx = 0; eIdx < enterBtns.length; eIdx++) {
     enterBtns[eIdx].addEventListener('click', function (e) {
+      e.stopPropagation();
       openMeetingRoomView(e.currentTarget.getAttribute('data-mtg-id'));
     });
   }
@@ -916,6 +1047,7 @@ function renderMeetingsOverview(container) {
   const editBtns = container.querySelectorAll('.mtg-edit-btn');
   for (let edIdx = 0; edIdx < editBtns.length; edIdx++) {
     editBtns[edIdx].addEventListener('click', function (e) {
+      e.stopPropagation();
       const id = e.currentTarget.getAttribute('data-mtg-id');
       const m = cachedMeetings.find((item) => item.id === id);
       if (m) openMeetingFormModal(m);
@@ -925,6 +1057,7 @@ function renderMeetingsOverview(container) {
   const pdfBtns = container.querySelectorAll('.mtg-pdf-btn');
   for (let pIdx = 0; pIdx < pdfBtns.length; pIdx++) {
     pdfBtns[pIdx].addEventListener('click', function (e) {
+      e.stopPropagation();
       const id = e.currentTarget.getAttribute('data-mtg-id');
       const m = cachedMeetings.find((item) => item.id === id);
       if (m) downloadMeetingPdfById(m);
@@ -934,23 +1067,24 @@ function renderMeetingsOverview(container) {
   const regenBtns = container.querySelectorAll('.mtg-regen-btn');
   for (let rIdx = 0; rIdx < regenBtns.length; rIdx++) {
     regenBtns[rIdx].addEventListener('click', async function (e) {
+      e.stopPropagation();
       const btn = e.currentTarget;
       const id = btn.getAttribute('data-mtg-id');
+      const m = cachedMeetings.find((item) => item.id === id) || { id };
       btn.disabled = true;
       btn.textContent = 'Generating...';
       try {
-        const res = await API.generateAndSaveMeetingMom(id, activeSession);
+        const res = await generateSessionMomForMeeting(m);
         if (res.ok) {
-          UI.showToast('Minutes of Meeting regenerated from saved transcript.', 'success');
+          UI.showToast('Session MoM generated locally. Click Download PDF to save a copy.', 'success');
           openMeetingRoomView(id);
         } else {
-          UI.showToast(res.message || 'No meeting transcript is available.', 'info');
+          UI.showToast(res.message || 'No session transcript is available.', 'info');
         }
       } catch (err) {
-        UI.showToast(err.message || 'Could not regenerate MoM.', 'error');
+        UI.showToast(err.message || 'Could not generate session MoM.', 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Regenerate MoM';
       }
     });
   }
@@ -958,17 +1092,22 @@ function renderMeetingsOverview(container) {
   const delBtns = container.querySelectorAll('.mtg-delete-btn');
   for (let dIdx = 0; dIdx < delBtns.length; dIdx++) {
     delBtns[dIdx].addEventListener('click', function (e) {
+      e.stopPropagation();
       const id = e.currentTarget.getAttribute('data-mtg-id');
       const m = cachedMeetings.find((item) => item.id === id);
       if (!m) return;
       UI.confirmDialog({
         title: 'Delete Meeting',
-        message: `Delete "${m.title}" (${m.meetingCode}) and all associated transcripts and MoM records?`,
+        message: `Delete "${m.title}" (${m.meetingCode}) and its meeting room chat and participant records?`,
         confirmLabel: 'Delete Meeting',
         confirmVariant: 'danger',
         onConfirm: async function () {
           try {
             await API.deleteMeeting(m.id);
+            sessionTranscriptsByMeeting.delete(m.id);
+            sessionMomByMeeting.delete(m.id);
+            sessionMomGeneratingIds.delete(m.id);
+            sessionMomErrorByMeeting.delete(m.id);
             UI.showToast('Meeting deleted.', 'info');
           } catch (err) {
             UI.showToast(err.message || 'Could not delete meeting.', 'error');
@@ -992,29 +1131,38 @@ function openMeetingRoomView(meetingId) {
     meetingId,
     function (data) {
       roomState = data;
-      // Automatically trigger MoM generation once when meeting transitions to Completed
-      if (
-        data &&
-        data.meeting &&
-        data.meeting.status === 'Completed' &&
-        data.meeting.momStatus === 'none' &&
-        !data.mom &&
-        !autoMomAttemptedIds.has(data.meeting.id)
-      ) {
-        autoMomAttemptedIds.add(data.meeting.id);
-        API.generateAndSaveMeetingMom(data.meeting.id, activeSession).catch((err) => {
-          console.warn('[TaskFlow] Auto MoM generation failed:', err);
-        });
-      }
       renderCurrentMeetScreen();
     },
     function (err) {
       if (activeMeetContainer) {
+        const cleanMsg = UI.formatActionErrorMessage(
+          err,
+          'You may not be an invited participant for this private meeting.'
+        );
+        let errPath = err && err.firestorePath ? err.firestorePath : '';
+        let errOp = err && err.operationType ? err.operationType : '';
+        let errFn = err && err.functionName ? err.functionName : '';
+        if (err && typeof err.message === 'string' && err.message.trim().charAt(0) === '{') {
+          try {
+            const parsed = JSON.parse(err.message);
+            if (!errFn && parsed && parsed.functionName) errFn = parsed.functionName;
+            if (!errOp && parsed && parsed.operationType) errOp = parsed.operationType;
+            if (!errPath && parsed && parsed.path) errPath = parsed.path;
+          } catch (_e) {
+            // ignore
+          }
+        }
+        const diagParts = [];
+        if (errFn) diagParts.push(`Fn: ${errFn}`);
+        if (errOp) diagParts.push(`Op: ${errOp}`);
+        if (errPath) diagParts.push(`Path: ${errPath}`);
+        const displayMsg = diagParts.length > 0 ? `${cleanMsg} (${diagParts.join(', ')})` : cleanMsg;
+
         activeMeetContainer.innerHTML =
           '<div class="panel"><div class="panel-body">' +
           UI.emptyStateHtml(
             'Unable to access meeting',
-            (err && err.message) || 'You may not be an invited participant for this private meeting.',
+            displayMsg,
             '<button type="button" class="btn btn-secondary" id="meet-err-back">Back to Meet</button>'
           ) +
           '</div></div>';
@@ -1037,18 +1185,22 @@ function closeMeetingRoomView() {
   renderCurrentMeetScreen();
 }
 
-function renderMomSectionHtml(meeting, mom) {
-  if (meeting.momStatus === 'generating') {
+function renderMomSectionHtml(meeting, mom, mergedTranscripts) {
+  const isGenerating = sessionMomGeneratingIds.has(meeting.id);
+  const errMsg = sessionMomErrorByMeeting.get(meeting.id) || '';
+  const hasTranscripts = Array.isArray(mergedTranscripts) && mergedTranscripts.length > 0;
+
+  if (isGenerating) {
     return (
       '<div class="panel mom-panel" id="mom-section-panel">' +
         '<div class="panel-header">' +
-          '<h2 class="panel-title">Minutes of Meeting (MoM)</h2>' +
-          '<span class="badge status-in-progress">Generating from transcript...</span>' +
+          '<h2 class="panel-title">Minutes of Meeting (MoM) &mdash; Session Only</h2>' +
+          '<span class="badge status-in-progress">Generating from session transcript...</span>' +
         '</div>' +
         '<div class="panel-body">' +
           UI.emptyStateHtml(
-            'Analyzing recorded conversation...',
-            'Generating structured Minutes of Meeting strictly from the saved transcript.'
+            'Analyzing recorded session conversation...',
+            'Generating structured Minutes of Meeting locally from your captured session transcript (not saved in Cloud Firestore).'
           ) +
         '</div>' +
       '</div>'
@@ -1056,22 +1208,23 @@ function renderMomSectionHtml(meeting, mom) {
   }
 
   if (!mom) {
-    const isUnavailable = meeting.momStatus === 'unavailable';
-    const message =
-      meeting.momError ||
-      (isUnavailable
-        ? 'Minutes of Meeting (MoM) cannot be generated because no meeting transcript is available.'
-        : 'Minutes of Meeting (MoM) has not been generated yet.');
+    const message = errMsg
+      ? errMsg
+      : hasTranscripts
+        ? 'Session transcript captured. Click "Generate Session MoM" to create a local MoM and download the PDF before closing or refreshing this tab (not saved in Firestore).'
+        : 'No speech transcript was captured in this browser session. Transcripts and MoM are session-only on the Firebase Spark free plan and are not permanently saved in Cloud Firestore.';
     return (
       '<div class="panel mom-panel" id="mom-section-panel">' +
         '<div class="panel-header">' +
-          '<h2 class="panel-title">Minutes of Meeting (MoM)</h2>' +
+          '<h2 class="panel-title">Minutes of Meeting (MoM) &mdash; Session Only</h2>' +
           '<div class="table-actions">' +
-            '<button type="button" class="btn btn-primary btn-sm" id="room-regen-mom-btn">Generate / Regenerate MoM</button>' +
+            (hasTranscripts
+              ? '<button type="button" class="btn btn-primary btn-sm" id="room-regen-mom-btn">Generate Session MoM</button>'
+              : '') +
           '</div>' +
         '</div>' +
         '<div class="panel-body">' +
-          `<div class="${meeting.momStatus === 'error' ? 'form-error-box' : 'form-info-box'}" style="margin-bottom:0;">` +
+          `<div class="${errMsg ? 'form-error-box' : 'form-info-box'}" style="margin-bottom:0;">` +
             UI.escapeHtml(message) +
           '</div>' +
         '</div>' +
@@ -1106,15 +1259,20 @@ function renderMomSectionHtml(meeting, mom) {
     '<div class="panel mom-panel" id="mom-section-panel">' +
       '<div class="panel-header">' +
         '<div>' +
-          '<h2 class="panel-title">Minutes of Meeting (MoM)</h2>' +
-          `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">Generated from ${Number(mom.transcriptWordCount || 0)} recorded words${mom.generatedAt ? ' &middot; ' + UI.escapeHtml(UI.formatDateTime(mom.generatedAt)) : ''}</div>` +
+          '<h2 class="panel-title">Minutes of Meeting (MoM) &mdash; Session Only</h2>' +
+          `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">Generated locally from ${Number(mom.transcriptWordCount || 0)} recorded words${mom.generatedAt ? ' &middot; ' + UI.escapeHtml(UI.formatDateTime(mom.generatedAt)) : ''}</div>` +
         '</div>' +
         '<div class="table-actions">' +
           '<button type="button" class="btn btn-primary btn-sm" id="room-download-pdf-btn">Download PDF</button>' +
-          '<button type="button" class="btn btn-secondary btn-sm" id="room-regen-mom-btn">Regenerate MoM</button>' +
+          (hasTranscripts
+            ? '<button type="button" class="btn btn-secondary btn-sm" id="room-regen-mom-btn">Regenerate Session MoM</button>'
+            : '') +
         '</div>' +
       '</div>' +
       '<div class="panel-body">' +
+        '<div class="form-info-box" style="margin-bottom:14px;">' +
+          '<strong>Session-Only Notice:</strong> This MoM is held temporarily in your current browser session and is <strong>not</strong> permanently saved in Cloud Firestore. Click <strong>Download PDF</strong> to save a local copy before refreshing or closing this tab.' +
+        '</div>' +
         '<div class="mom-meta-grid">' +
           '<div class="mom-meta-item"><div class="mom-label">1. Meeting Title</div><div class="mom-val">' + UI.escapeHtml(mom.meetingTitle || meeting.title) + '</div></div>' +
           '<div class="mom-meta-item"><div class="mom-label">2. Meeting Date &amp; Time</div><div class="mom-val">' + UI.escapeHtml(mom.meetingDateTime) + '</div></div>' +
@@ -1169,7 +1327,7 @@ function renderMeetingRoomScreen(container) {
     return;
   }
 
-  const { meeting, participants, messages, transcripts, mom } = roomState;
+  const { meeting, participants, messages, transcripts: firestoreTranscripts, mom: firestoreMom } = roomState;
   if (!meeting) {
     container.innerHTML =
       '<div class="panel"><div class="panel-body">' +
@@ -1183,6 +1341,15 @@ function renderMeetingRoomScreen(container) {
     return;
   }
 
+  const transcripts = getCombinedTranscripts(meeting.id, firestoreTranscripts);
+  const mom = getEffectiveMom(meeting.id, firestoreMom);
+  const hasSessionTranscripts = transcripts.length > 0;
+  const showMomSection =
+    meeting.status === 'Completed' ||
+    Boolean(mom) ||
+    hasSessionTranscripts ||
+    sessionMomGeneratingIds.has(meeting.id);
+
   const isCompleted = meeting.status === 'Completed';
   const isInRoom = activeSession && meeting.activeParticipantIds.includes(activeSession.uid);
   const isInvited = activeSession && meeting.participantIds.includes(activeSession.uid);
@@ -1195,7 +1362,12 @@ function renderMeetingRoomScreen(container) {
   const isLocalTranscribing = audioRec.status === 'transcribing' && audioRec.meetingId === meeting.id;
 
   const participantMap = new Map();
-  participants.forEach((p) => participantMap.set(p.uid, p));
+  participants.forEach((p) =>
+    participantMap.set(p.uid, {
+      ...p,
+      inRoom: !isCompleted && Boolean(p.inRoom) && meeting.activeParticipantIds.includes(p.uid)
+    })
+  );
   // Ensure every participantId shows up even if presence doc wasn't loaded
   meeting.participantIds.forEach((uid, idx) => {
     if (!participantMap.has(uid)) {
@@ -1204,12 +1376,17 @@ function renderMeetingRoomScreen(container) {
         name: meeting.participantNames[idx] || 'Participant',
         role: 'employee',
         designation: '',
-        inRoom: meeting.activeParticipantIds.includes(uid),
+        inRoom: !isCompleted && meeting.activeParticipantIds.includes(uid),
         hasJoined: false
       });
     }
   });
   const rosterList = Array.from(participantMap.values());
+
+  const safeMeetUrl =
+    meeting.meetUrl && /^https?:\/\/.+/i.test(String(meeting.meetUrl).trim())
+      ? String(meeting.meetUrl).trim()
+      : '';
 
   let topActionsHtml = '';
   if (!isCompleted) {
@@ -1221,12 +1398,25 @@ function renderMeetingRoomScreen(container) {
     if (canEnd) {
       topActionsHtml += '<button type="button" class="btn btn-danger" id="room-end-btn">End Meeting</button>';
     }
+    if (mom) {
+      topActionsHtml += '<button type="button" class="btn btn-secondary" id="room-top-pdf-btn">Download MoM PDF</button>';
+    } else if (hasSessionTranscripts) {
+      topActionsHtml += '<button type="button" class="btn btn-secondary" id="room-top-regen-btn">Generate Session MoM</button>';
+    }
+    if (safeMeetUrl) {
+      topActionsHtml += `<a class="btn btn-secondary" id="room-open-meet-btn" href="${UI.escapeHtml(safeMeetUrl)}" target="_blank" rel="noopener noreferrer">Open Google Meet</a>`;
+    }
   } else {
-    topActionsHtml += '<button type="button" class="btn btn-primary" id="room-view-mom-btn">View MoM</button>';
+    topActionsHtml += `<button type="button" class="btn btn-primary" id="room-view-mom-btn">${mom ? 'View Session MoM' : 'MoM Status'}</button>`;
     if (mom) {
       topActionsHtml += '<button type="button" class="btn btn-secondary" id="room-top-pdf-btn">Download PDF</button>';
     }
-    topActionsHtml += '<button type="button" class="btn btn-secondary" id="room-top-regen-btn">Regenerate MoM</button>';
+    if (hasSessionTranscripts) {
+      topActionsHtml += `<button type="button" class="btn btn-secondary" id="room-top-regen-btn">${mom ? 'Regenerate MoM' : 'Generate Session MoM'}</button>`;
+    }
+    if (safeMeetUrl) {
+      topActionsHtml += `<a class="btn btn-secondary" id="room-open-meet-btn" href="${UI.escapeHtml(safeMeetUrl)}" target="_blank" rel="noopener noreferrer">Open Google Meet</a>`;
+    }
   }
 
   const recordingBannerHtml =
@@ -1234,7 +1424,7 @@ function renderMeetingRoomScreen(container) {
       ? '<div class="meet-recording-banner">' +
           '<div class="recorder-indicator">' +
             '<span class="recorder-dot" aria-hidden="true"></span>' +
-            `<span>${isLocalTranscribing ? 'Transcribing spoken conversation via Speech-to-Text...' : UI.escapeHtml(meeting.recordingConsentMessage || 'Recording & Transcription Active — All participants informed.')}</span>` +
+            `<span>${isLocalTranscribing ? 'Transcribing spoken conversation via Gemini Speech-to-Text (session only)...' : UI.escapeHtml(meeting.recordingConsentMessage || 'Recording & Transcription Active — All participants informed.')}</span>` +
           '</div>' +
           `<span id="meet-rec-timer" class="recorder-timer">${isLocalRecording ? formatTimer(Date.now() - audioRec.startedAt) : ''}</span>` +
         '</div>'
@@ -1244,18 +1434,18 @@ function renderMeetingRoomScreen(container) {
     !isCompleted && isInRoom
       ? '<div class="panel" style="margin-bottom:20px;">' +
           '<div class="panel-header">' +
-            '<h2 class="panel-title">Recording &amp; Speech-to-Text Capture</h2>' +
-            `<span class="panel-meta">${transcripts.length} saved transcript segment${transcripts.length === 1 ? '' : 's'}</span>` +
+            '<h2 class="panel-title">Recording &amp; Session Speech-to-Text</h2>' +
+            `<span class="panel-meta">${transcripts.length} session segment${transcripts.length === 1 ? '' : 's'}</span>` +
           '</div>' +
           '<div class="panel-body">' +
             recordingBannerHtml +
             '<div class="meet-record-footer">' +
               '<div style="font-size:0.8125rem; color:var(--text-secondary);">' +
                 (isLocalRecording
-                  ? 'Microphone capture active. Click <strong>Stop Recording</strong> to transcribe and store this conversation segment.'
+                  ? 'Microphone capture active. Click <strong>Stop Recording</strong> to transcribe into this browser session (not saved in Firestore).'
                   : isLocalTranscribing
                     ? 'Please wait while Gemini Speech-to-Text transcribes your recording...'
-                    : 'Capture conversation only after participants are informed and recording is started.') +
+                    : 'Capture conversation after informing participants. Transcripts stay in this browser session only and are not saved in Firestore.') +
               '</div>' +
               '<div class="recorder-controls">' +
                 (!isLocalRecording && !isLocalTranscribing
@@ -1306,9 +1496,15 @@ function renderMeetingRoomScreen(container) {
             .join('') +
         '</div>';
 
+  const transcriptsNoticeHtml =
+    '<div class="form-info-box" style="margin-bottom:12px;">' +
+      '<strong>Session-Only Transcript:</strong> Transcribed segments stay in your current browser session only and are <strong>not permanently saved in Cloud Firestore</strong>. Generate and download the MoM PDF before refreshing or closing this tab.' +
+    '</div>';
+
   const transcriptsHtml =
-    transcripts.length === 0
-      ? '<p style="color:var(--text-muted); font-size:0.875rem;">No spoken transcript segments have been recorded yet.</p>'
+    transcriptsNoticeHtml +
+    (transcripts.length === 0
+      ? '<p style="color:var(--text-muted); font-size:0.875rem;">No spoken transcript segments have been captured in this browser session yet.</p>'
       : '<div class="meet-transcript-list">' +
           transcripts
             .map(
@@ -1322,7 +1518,7 @@ function renderMeetingRoomScreen(container) {
                 '</div>'
             )
             .join('') +
-        '</div>';
+        '</div>');
 
   const participantsHtml = rosterList
     .map((p) => {
@@ -1368,8 +1564,8 @@ function renderMeetingRoomScreen(container) {
               '<span aria-hidden="true">&middot;</span>' +
               `<span><strong>Participants:</strong> ${UI.escapeHtml((meeting.participantNames || []).join(', '))}</span>` +
             '</div>' +
-            (meeting.meetUrl
-              ? `<div style="margin-top:8px;"><a class="meet-card-url" href="${UI.escapeHtml(meeting.meetUrl)}" target="_blank" rel="noopener noreferrer">${UI.escapeHtml(meeting.meetUrl)}</a></div>`
+            (safeMeetUrl
+              ? `<div style="margin-top:8px; font-size:0.8125rem; color:var(--text-secondary);"><strong>External Meeting URL:</strong> <span class="mono">${UI.escapeHtml(safeMeetUrl)}</span></div>`
               : '') +
           '</div>' +
           `<div class="meet-simple-actions">${topActionsHtml}</div>` +
@@ -1377,7 +1573,7 @@ function renderMeetingRoomScreen(container) {
       '</div>' +
     '</div>' +
 
-    (isCompleted ? renderMomSectionHtml(meeting, mom) : '') +
+    (showMomSection ? renderMomSectionHtml(meeting, mom, transcripts) : '') +
 
     recordingControlsPanelHtml +
 
@@ -1406,7 +1602,7 @@ function renderMeetingRoomScreen(container) {
 
         '<div class="panel">' +
           '<div class="panel-header">' +
-            '<h2 class="panel-title">Saved Meeting Transcript</h2>' +
+            '<h2 class="panel-title">Session Transcript (Not Saved in Firestore)</h2>' +
             `<span class="panel-meta">${transcripts.length} segment${transcripts.length === 1 ? '' : 's'}</span>` +
           '</div>' +
           `<div class="panel-body">${transcriptsHtml}</div>` +
@@ -1442,15 +1638,23 @@ function renderMeetingRoomScreen(container) {
     chatFeed.scrollTop = chatFeed.scrollHeight;
   }
 
+  const openMeetBtn = container.querySelector('#room-open-meet-btn');
+  if (openMeetBtn) {
+    openMeetBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+    });
+  }
+
   const joinBtn = container.querySelector('#room-join-btn');
   if (joinBtn) {
-    joinBtn.addEventListener('click', async function () {
+    joinBtn.addEventListener('click', async function (e) {
+      e.stopPropagation();
       joinBtn.disabled = true;
       try {
         await API.joinMeetingRoom(meeting.id, activeSession);
         UI.showToast('You joined the meeting room.', 'success');
       } catch (err) {
-        UI.showToast(err.message || 'Could not join meeting room.', 'error');
+        UI.showToast(formatErrorWithDiag(err, 'Could not join meeting room.'), 'error');
         joinBtn.disabled = false;
       }
     });
@@ -1458,23 +1662,27 @@ function renderMeetingRoomScreen(container) {
 
   const leaveBtn = container.querySelector('#room-leave-btn');
   if (leaveBtn) {
-    leaveBtn.addEventListener('click', async function () {
+    leaveBtn.addEventListener('click', async function (e) {
+      e.stopPropagation();
       leaveBtn.disabled = true;
       try {
         if (audioRec.status === 'recording' && audioRec.meetingId === meeting.id) {
-          UI.showToast('Finalizing your recording transcript before leaving...', 'info');
-          await stopAndTranscribeCurrentRecording();
+          UI.showToast('Finalizing your session recording transcript before leaving...', 'info');
+          await stopAndTranscribeCurrentRecording({ skipFirestoreStop: true });
         }
         const res = await API.leaveMeetingRoom(meeting.id, activeSession);
-        if (res && res.autoCompleted) {
-          UI.showToast('All participants left. Generating Minutes of Meeting (MoM)...', 'info');
-          autoMomAttemptedIds.add(meeting.id);
-          await API.generateAndSaveMeetingMom(meeting.id, activeSession);
+        const latestSegments = getCombinedTranscripts(meeting.id, firestoreTranscripts);
+        if (res && res.autoCompleted && latestSegments.length > 0) {
+          UI.showToast('All participants left. Generating session MoM for PDF download...', 'info');
+          const momRes = await generateSessionMomForMeeting(meeting);
+          if (momRes && momRes.ok) {
+            UI.showToast('Session MoM ready. Click Download PDF to save a copy.', 'success');
+          }
         } else {
           UI.showToast('You left the meeting room.', 'info');
         }
       } catch (err) {
-        UI.showToast(err.message || 'Could not leave meeting.', 'error');
+        UI.showToast(formatErrorWithDiag(err, 'Could not leave meeting.'), 'error');
         leaveBtn.disabled = false;
       }
     });
@@ -1482,28 +1690,33 @@ function renderMeetingRoomScreen(container) {
 
   const endBtn = container.querySelector('#room-end-btn');
   if (endBtn) {
-    endBtn.addEventListener('click', function () {
+    endBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
       UI.confirmDialog({
         title: 'End Meeting',
-        message: 'End this meeting for all participants and automatically generate the Minutes of Meeting (MoM) from any recorded transcript?',
+        message: 'End this meeting for all participants? If speech was recorded in this browser session, a local MoM will be generated for PDF download (not saved in Firestore).',
         confirmLabel: 'End Meeting',
         confirmVariant: 'danger',
         onConfirm: async function () {
           try {
             if (audioRec.status === 'recording' && audioRec.meetingId === meeting.id) {
               UI.showToast('Finalizing recording transcript before ending meeting...', 'info');
-              await stopAndTranscribeCurrentRecording();
+              await stopAndTranscribeCurrentRecording({ skipFirestoreStop: true });
             }
             await API.endMeetingRoom(meeting.id, activeSession);
-            autoMomAttemptedIds.add(meeting.id);
-            const momRes = await API.generateAndSaveMeetingMom(meeting.id, activeSession);
-            if (momRes && momRes.ok) {
-              UI.showToast('Meeting completed and MoM generated.', 'success');
-            } else if (momRes && momRes.reason === 'unavailable') {
-              UI.showToast(momRes.message, 'info');
+            const latestSegments = getCombinedTranscripts(meeting.id, firestoreTranscripts);
+            if (latestSegments.length > 0) {
+              const momRes = await generateSessionMomForMeeting(meeting);
+              if (momRes && momRes.ok) {
+                UI.showToast('Meeting completed. Session MoM ready — click Download PDF to save.', 'success');
+              } else if (momRes && momRes.reason === 'unavailable') {
+                UI.showToast(momRes.message, 'info');
+              }
+            } else {
+              UI.showToast('Meeting marked Completed (no session transcript was captured).', 'info');
             }
           } catch (err) {
-            UI.showToast(err.message || 'Could not end meeting.', 'error');
+            UI.showToast(formatErrorWithDiag(err, 'Could not end meeting.'), 'error');
           }
         }
       });
@@ -1512,14 +1725,16 @@ function renderMeetingRoomScreen(container) {
 
   const startRecBtn = container.querySelector('#room-start-rec-btn');
   if (startRecBtn) {
-    startRecBtn.addEventListener('click', function () {
+    startRecBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
       openRecordingConsentModal(meeting);
     });
   }
 
   const stopRecBtn = container.querySelector('#room-stop-rec-btn');
   if (stopRecBtn) {
-    stopRecBtn.addEventListener('click', function () {
+    stopRecBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
       stopAndTranscribeCurrentRecording();
     });
   }
@@ -1536,7 +1751,7 @@ function renderMeetingRoomScreen(container) {
         await API.sendMeetingMessage(meeting.id, txt, activeSession);
       } catch (err) {
         input.value = txt;
-        UI.showToast(err.message || 'Could not send message.', 'error');
+        UI.showToast(formatErrorWithDiag(err, 'Could not send message.'), 'error');
       }
     });
   }
@@ -1567,14 +1782,14 @@ function renderMeetingRoomScreen(container) {
     btn.addEventListener('click', async function () {
       btn.disabled = true;
       try {
-        const res = await API.generateAndSaveMeetingMom(meeting.id, activeSession);
-        if (res.ok) {
-          UI.showToast('Minutes of Meeting regenerated from saved transcript.', 'success');
-        } else {
-          UI.showToast(res.message || 'No meeting transcript is available.', 'info');
+        const res = await generateSessionMomForMeeting(meeting);
+        if (res && res.ok) {
+          UI.showToast('Session MoM generated locally. Click Download PDF to save a copy.', 'success');
+        } else if (res) {
+          UI.showToast(res.message || 'No session transcript is available.', 'info');
         }
       } catch (err) {
-        UI.showToast(err.message || 'Could not regenerate MoM.', 'error');
+        UI.showToast(err.message || 'Could not generate session MoM.', 'error');
       } finally {
         btn.disabled = false;
       }
@@ -1593,6 +1808,14 @@ function renderCurrentMeetScreen() {
 
 /* ---------------- Public View Renderer ---------------- */
 export function renderMeetView(container, session) {
+  const nextUid = (session && session.uid) || null;
+  if (lastSessionUid && nextUid !== lastSessionUid) {
+    sessionTranscriptsByMeeting.clear();
+    sessionMomByMeeting.clear();
+    sessionMomGeneratingIds.clear();
+    sessionMomErrorByMeeting.clear();
+  }
+  lastSessionUid = nextUid;
   activeMeetContainer = container;
   activeSession = session;
 

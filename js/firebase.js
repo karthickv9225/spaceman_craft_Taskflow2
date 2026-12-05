@@ -52,9 +52,10 @@ export const OperationType = Object.freeze({
   WRITE: 'write'
 });
 
-export function handleFirestoreError(error, operationType, path) {
+export function handleFirestoreError(error, operationType, path, functionName = '', details = null) {
   const errInfo = {
     error: error instanceof Error ? error.message : String(error),
+    ...(functionName ? { functionName } : {}),
     authInfo: {
       userId: auth.currentUser ? auth.currentUser.uid : null,
       email: auth.currentUser ? auth.currentUser.email : null,
@@ -70,7 +71,8 @@ export function handleFirestoreError(error, operationType, path) {
           : []
     },
     operationType,
-    path
+    path,
+    ...(details && typeof details === 'object' ? { details } : {})
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
